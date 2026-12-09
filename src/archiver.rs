@@ -55,6 +55,8 @@ pub struct RefreshSummary {
     pub pruned: Vec<String>,
     /// True when the remote could not be reached at all.
     pub remote_unavailable: bool,
+    /// True when this refresh declared the remote dead for good.
+    pub remote_dead: bool,
     /// Commit count in the new branch snapshot, when a compare was available.
     pub branch_commits: Option<u64>,
     /// Markdown changelog for the new branch snapshot (commit readout).
@@ -638,6 +640,7 @@ impl Archiver {
             unavailable_since: None,
             color: None,
             auto_color,
+            favorite: false,
             unidentified: false,
             schema: crate::migrations::SCHEMA_VERSION,
         };
@@ -1175,6 +1178,7 @@ impl Archiver {
             let state = if dead { "dead" } else { "unavailable" };
             tracing::warn!(repo = %rel, days_since_unavailable = days, dead, "remote unreachable; keeping local copy");
             manifest.remote_state = Some(state.into());
+            summary.remote_dead = dead;
             manifest.unavailable_since = Some(since);
             manifest.last_checked = Some(now_rfc3339());
             crate::types::write_json(&manifest_path, &manifest)?;

@@ -178,6 +178,7 @@ mod tests {
                 stars: None,
                 color: None,
                 auto_color: None,
+                favorite: false,
                 unidentified: false,
                 schema: 0,
             })

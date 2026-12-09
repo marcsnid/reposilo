@@ -137,7 +137,8 @@ button:hover, button[type="submit"]:hover { background: var(--chip-hover); }
 .view-btn .icon { margin-right: 0; }
 
 .layout { display: flex; gap: 1.2rem; padding: 0.6rem 1.2rem 2rem; align-items: flex-start; }
-.sidebar { flex: 0 0 240px; position: sticky; top: 3.6rem; }
+/* sticky below the topbar, but scrolls on its own so long lists stay reachable */
+.sidebar { flex: 0 0 240px; position: sticky; top: 3.6rem; max-height: calc(100vh - 4.4rem); overflow-y: auto; overscroll-behavior: contain; padding-right: 0.3rem; }
 .sidebar h3 {
   font-size: 0.8rem; text-transform: uppercase; color: var(--text-muted);
   margin: 1rem 0 0.4rem;
@@ -220,6 +221,7 @@ button:hover, button[type="submit"]:hover { background: var(--chip-hover); }
   font-size: 0.85rem; padding: 0.9rem 0;
 }
 .card {
+  position: relative; /* anchor for the favorite ribbon */
   background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px;
   padding: 0.9rem 1rem; display: flex; flex-direction: column; gap: 0.35rem;
   transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
@@ -254,14 +256,16 @@ button:hover, button[type="submit"]:hover { background: var(--chip-hover); }
 /* quick actions: revealed on hover / keyboard focus */
 .card-actions {
   display: inline-flex; flex: 0 0 auto; gap: 0.25rem; margin-left: auto;
-  opacity: 0; pointer-events: none; transition: opacity 0.12s ease;
 }
-.card:hover .card-actions, .card:focus-within .card-actions { opacity: 1; pointer-events: auto; }
 .card-action {
   position: relative; display: inline-flex; align-items: center; justify-content: center;
   width: 1.7rem; height: 1.7rem; padding: 0; border-radius: 6px; overflow: hidden;
   background: var(--chip-bg); border: 1px solid var(--border); color: var(--text-muted); cursor: pointer;
+  opacity: 0; pointer-events: none; transition: opacity 0.12s ease;
 }
+.card:hover .card-action, .card:focus-within .card-action { opacity: 1; pointer-events: auto; }
+/* on a favorited card the star stays visible; other actions remain hover/focus-only */
+.card.fav .fav-btn { opacity: 1; pointer-events: auto; }
 /* Keep the refresh spinner out of flow: the button remains 1.7rem square. */
 .card-action .spinner {
   position: absolute; top: 50%; left: 50%; width: 1rem; height: 1rem;
@@ -270,6 +274,15 @@ button:hover, button[type="submit"]:hover { background: var(--chip-hover); }
 .card-action .spinner.htmx-request + .icon { visibility: hidden; }
 .card-action:hover { background: var(--chip-hover); color: var(--text); text-decoration: none; }
 .card-action .icon { margin: 0; width: 0.9em; height: 0.9em; }
+/* favorite star: filled accent when on; bookmark strip runs down the left edge */
+.fav-btn.on { color: var(--accent); }
+.fav-btn.on .icon { fill: currentColor; }
+.card.fav::before {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 3px;
+  background: var(--accent);
+  border-radius: 8px 0 0 8px; /* matches the card radius so the strip hugs the rounded edge */
+  pointer-events: none;
+}
 .card[draggable] .card-actions, .card[draggable] .card-action { cursor: pointer; }
 .card[draggable] .card-action:active { cursor: pointer; }
 .card-sub { color: var(--text-muted); font-size: 0.8rem; }
@@ -279,12 +292,18 @@ button:hover, button[type="submit"]:hover { background: var(--chip-hover); }
   min-height: 2.4em; /* reserve the README-derived description slot */
 }
 .card-meta { display: flex; gap: 0.9rem; color: var(--text-muted); font-size: 0.8rem; flex-wrap: wrap; }
+/* forge link in the card meta row and the detail About list */
+.remote-link { color: var(--text-muted); }
+.remote-link:hover { color: var(--link); }
+.remote-link.dead { color: var(--danger); }
+.remote-link.dead:hover { color: var(--danger); }
 .card .chips { padding: 0.2rem 0 0 0; }
 
 /* list view: same cards, laid out as dense single-line rows */
 html[data-view="list"] .grid { grid-template-columns: 1fr; gap: 0.35rem; }
 html[data-view="list"] .card {
   flex-direction: row; align-items: center; gap: 1rem; padding: 0.45rem 0.9rem;
+  overflow: hidden;
 }
 html[data-view="list"] .card:hover { transform: none; }
 /* head: title truncates instead of wrapping into a second line */
@@ -299,11 +318,13 @@ html[data-view="list"] .card-desc {
   flex: 1 1 auto; min-width: 0; min-height: 1.2em; margin: 0;
   -webkit-line-clamp: 1; font-size: 0.82rem;
 }
-/* meta takes its natural width and each item stays on one line */
-html[data-view="list"] .card-meta { flex: 0 0 auto; flex-wrap: nowrap; }
-html[data-view="list"] .card-meta > span { white-space: nowrap; }
+/* meta stays on one line and clips rather than pushing the row wider */
+html[data-view="list"] .card-meta { flex: 1 1 auto; min-width: 0; overflow: hidden; flex-wrap: nowrap; }
+/* every meta entry (spans and the remote-link anchor) stays on one line */
+html[data-view="list"] .card-meta > * { white-space: nowrap; }
+html[data-view="list"] .card-meta > .remote-link { display: inline-flex; align-items: center; flex: 0 0 auto; }
 html[data-view="list"] .card .chips {
-  padding: 0; flex: 0 0 auto; flex-wrap: nowrap; overflow: hidden; max-width: 18rem;
+  padding: 0; flex: 0 0 auto; min-width: 0; flex-wrap: nowrap; overflow: hidden; max-width: 18rem;
   margin-left: auto;
 }
 html[data-view="list"] .card .chips .chip {
@@ -519,7 +540,7 @@ table.files tr:last-child td { border-bottom: none; }
 
 @media (max-width: 800px) {
   .layout { flex-direction: column; }
-  .sidebar { position: static; flex: none; }
+  .sidebar { position: static; flex: none; max-height: none; overflow: visible; }
   .detail-cols { flex-direction: column; }
   /* keep list rows one line: drop the optional columns instead of wrapping */
   html[data-view="list"] .card-head { flex-basis: 12rem; }
@@ -654,7 +675,14 @@ table.files tr:last-child td { border-bottom: none; }
   background: var(--bg-inset); border: 1px solid var(--border); border-radius: 6px; color: var(--text); }
 
 /* ---------- notifications ---------- */
-.notification { margin-bottom: 0.6rem; }
+.notification { position: relative; margin-bottom: 0.6rem; }
+/* left-edge strip on favorited rows, matching the card's `.card.fav::before` */
+.notification.fav::before {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 3px;
+  background: var(--accent);
+  border-radius: 8px 0 0 8px; /* the notifications panel radius is also 8px */
+  pointer-events: none;
+}
 .notification .notif-row { display: flex; gap: 0.8rem; align-items: flex-start; }
 .notification .notif-ident {
   flex: 0 0 12rem; min-width: 0; display: flex; align-items: center; gap: 0.4rem;

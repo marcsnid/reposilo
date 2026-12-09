@@ -18,7 +18,7 @@ use crate::server::AppState;
 pub mod views;
 use views::{
     build_detail_ctx, build_list_ctx, page_url, BlobCtx, BlobT, DetailT, FolderFormCtx, FolderFormT,
-    FragmentT, IndexT, JobCtx, JobT, RepoEditT, TagsCtx, TagsT,
+    FragmentT, IndexT, JobCtx, JobT, RepoCardT, RepoEditT, TagsCtx, TagsT,
 };
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -65,16 +65,18 @@ fn html(s: String) -> Response {
 }
 
 /// Build the out-of-bounds app refresh (swaps #app in the grid after a job
-/// completes, so new repos/tags appear without a page reload). Also refreshes
-/// the topbar folder datalist, which lives outside #app and would otherwise
-/// keep the folder list it saw when the page first loaded.
-async fn oob_app_refresh(st: &Arc<AppState>) -> String {
-    oob_app_refresh_with(st, &[], "", "").await
+/// completes, so new repos/tags appear without a page reload). Rebuilds with
+/// the filters of the page the request came from, so an action never resets
+/// the view the user is looking at. Also refreshes the topbar folder datalist,
+/// which lives outside #app and would otherwise keep the folder list it saw
+/// when the page first loaded.
+async fn oob_app_refresh(st: &Arc<AppState>, headers: &HeaderMap) -> String {
+    let (tags, q, folder) = filters_from_request(headers);
+    oob_app_refresh_with(st, &tags, &q, &folder).await
 }
 
-/// Same as [`oob_app_refresh`], but rebuilds the grid with the given filters so
-/// an in-page action (for example a background add) does not reset the view the
-/// user is looking at.
+/// Low-level builder: rebuilds the #app fragment (plus the folder datalist)
+/// with the given filters.
 async fn oob_app_refresh_with(st: &Arc<AppState>, tags: &[String], q: &str, folder: &str) -> String {
     let ctx = views::build_list_ctx(st, tags, q, folder, 0).await;
     let inner = views::FragmentT { ctx }.render().unwrap_or_default();
@@ -523,6 +525,39 @@ async fn update_tags(
     render(&TagsT { ctx })
 }
 
+/// POST /repos/{rel}/favorite: flip the favorite flag on the manifest and
+/// return the fresh card, so htmx can swap `closest .card` in place. The
+/// returned card's tag links keep the filters of the page the request came
+/// from (hx-current-url / referer).
+async fn toggle_favorite(
+    st: &Arc<AppState>,
+    rel: &str,
+    form: HashMap<String, String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(repo) = st.find_repo(rel).await else {
+        return (StatusCode::NOT_FOUND, "no such repo").into_response();
+    };
+    // The manifest on disk is the source of truth (same as the tag editor).
+    let manifest_path = repo.dir.join("repo.json");
+    let mut manifest = match crate::types::read_json::<crate::types::RepoManifest>(&manifest_path) {
+        Ok(m) => m,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+    };
+    // The favorite control posts the target state explicitly; a missing field
+    // means "mark as favorite" (the common click path carries the value).
+    manifest.favorite = !form.get("on").is_some_and(|s| s == "0");
+    if let Err(e) = crate::types::write_json(&manifest_path, &manifest) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response();
+    }
+    let _ = st.reindex().await;
+    let (tags, q, folder) = filters_from_request(&headers);
+    let Some(card) = views::card_for(st, rel, &tags, &q, &folder).await else {
+        return (StatusCode::NOT_FOUND, "no such repo").into_response();
+    };
+    render(&RepoCardT { r: card })
+}
+
 /// POST /repos/{rel}/refresh: UI-triggered refresh with a polling element.
 async fn refresh_ui(st: &Arc<AppState>, rel: &str) -> Response {
     if st.find_repo(rel).await.is_none() {
@@ -546,6 +581,7 @@ async fn refresh_ui(st: &Arc<AppState>, rel: &str) -> Response {
 async fn repo_post(
     State(st): State<Arc<AppState>>,
     AxPath(rest): AxPath<String>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     if let Some(rel) = rest.strip_suffix("/tags") {
@@ -554,17 +590,19 @@ async fn repo_post(
             value: form.get("value").cloned().unwrap_or_default(),
         };
         update_tags(&st, rel, edit).await
+    } else if let Some(rel) = rest.strip_suffix("/favorite") {
+        toggle_favorite(&st, rel, form, headers).await
     } else if let Some(rel) = rest.strip_suffix("/refresh") {
         refresh_ui(&st, rel).await
     } else if let Some(rel) = rest.strip_suffix("/origin") {
         let edit = OriginForm { value: form.get("value").cloned().unwrap_or_default() };
-        assign_origin_ui(&st, rel, edit).await
+        assign_origin_ui(&st, rel, edit, headers).await
     } else if let Some(rel) = rest.strip_suffix("/metadata") {
-        save_metadata_ui(&st, rel, form, false).await
+        save_metadata_ui(&st, rel, form, false, headers).await
     } else if let Some(rel) = rest.strip_suffix("/edit") {
-        save_metadata_ui(&st, rel, form, true).await
+        save_metadata_ui(&st, rel, form, true, headers).await
     } else if let Some(rel) = rest.strip_suffix("/delete") {
-        delete_repo_ui(&st, rel, form).await
+        delete_repo_ui(&st, rel, form, headers).await
     } else {
         (StatusCode::NOT_FOUND, "unknown action").into_response()
     }
@@ -642,6 +680,7 @@ async fn save_metadata_ui(
     rel: &str,
     form: HashMap<String, String>,
     from_modal: bool,
+    headers: HeaderMap,
 ) -> Response {
     let schedule_days = match optional_u32(&form, "schedule_days", "Update interval") {
         Ok(v) => v,
@@ -740,7 +779,7 @@ async fn save_metadata_ui(
 
     // refresh the whole page content when the repo moved (URL changed)
     let moved = new_rel != repo.rel;
-    let oob = oob_app_refresh(st).await;
+    let oob = oob_app_refresh(st, &headers).await;
     let msg = if origin_changed {
         format!(r#"&#10003; Metadata saved: origin set, repo is now <a href="/repos/{new_rel}">{new_rel}</a><br><span class="dim">Hit Force Refresh to clone it</span>"#)
     } else if moved {
@@ -780,7 +819,7 @@ struct OriginForm {
     #[serde(default)] value: String, // origin URL
 }
 
-async fn assign_origin_ui(st: &Arc<AppState>, rel: &str, form: OriginForm) -> Response {
+async fn assign_origin_ui(st: &Arc<AppState>, rel: &str, form: OriginForm, headers: HeaderMap) -> Response {
     let origin = form.value.trim().to_string();
     if origin.is_empty() {
         return html(r#"<div class="import-error">origin URL is required</div>"#.into());
@@ -795,7 +834,7 @@ async fn assign_origin_ui(st: &Arc<AppState>, rel: &str, form: OriginForm) -> Re
     st.unlock_repo(rel).await;
     match result {
         Ok(new_rel) => {
-            let oob = oob_app_refresh(st).await;
+            let oob = oob_app_refresh(st, &headers).await;
             html(format!(
                 r#"<div class="job-status ok">✓ Origin saved: repo is now <a href="/repos/{new_rel}">{new_rel}</a><br><span class="dim">Hit ⟳ Force Refresh to clone it</span></div>{oob}"#
             ))
@@ -841,7 +880,7 @@ async fn delete_confirm_ui(st: &Arc<AppState>, rel: &str) -> Response {
 
 /// POST /repos/{rel}/delete: unregister (and optionally remove files), then
 /// send the browser back to the index. Requires the typed name to match.
-async fn delete_repo_ui(st: &Arc<AppState>, rel: &str, form: HashMap<String, String>) -> Response {
+async fn delete_repo_ui(st: &Arc<AppState>, rel: &str, form: HashMap<String, String>, headers: HeaderMap) -> Response {
     let Some(repo) = st.find_repo(rel).await else {
         return (StatusCode::NOT_FOUND, "no such repo").into_response();
     };
@@ -868,7 +907,7 @@ async fn delete_repo_ui(st: &Arc<AppState>, rel: &str, form: HashMap<String, Str
             };
             let mut resp = html(format!(
                 r#"<div class="job-status ok">{msg}</div>{}"#,
-                oob_app_refresh(st).await
+                oob_app_refresh(st, &headers).await
             ));
             resp.headers_mut()
                 .insert("HX-Redirect", axum::http::HeaderValue::from_static("/"));
@@ -914,7 +953,11 @@ struct MoveForm {
 
 /// POST /repos/move: drag-and-drop target. Moves a repo into a folder and
 /// answers with an out-of-bounds #app refresh; errors land in #toast.
-async fn repo_move(State(st): State<Arc<AppState>>, Form(form): Form<MoveForm>) -> Response {
+async fn repo_move(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<MoveForm>,
+) -> Response {
     let err = |msg: String| html(format!(r#"<div class="import-error">{}</div>"#, html_escape(&msg)));
     let rel = form.rel.trim().trim_matches('/').to_string();
     let Some(repo) = st.find_repo(&rel).await else {
@@ -928,7 +971,7 @@ async fn repo_move(State(st): State<Arc<AppState>>, Form(form): Form<MoveForm>) 
     match result {
         Ok(_) => {
             st.reindex().await.ok();
-            html(format!("{}{}", oob_toast("Repository moved"), oob_app_refresh(&st).await))
+            html(format!("{}{}", oob_toast("Repository moved"), oob_app_refresh(&st, &headers).await))
         }
         Err(e) => err(e),
     }
@@ -961,12 +1004,12 @@ fn bulk_toast(ok: bool, msg: &str) -> Response {
 
 /// A success toast plus an out-of-bounds refresh of the grid (which also
 /// resets the selection UI) and a close for the bulk modal, if one is open.
-async fn bulk_done(st: &Arc<AppState>, msg: String) -> Response {
+async fn bulk_done(st: &Arc<AppState>, msg: String, headers: &HeaderMap) -> Response {
     html(format!(
         r#"<div class="job-status ok">{}</div>{}{}"#,
         html_escape(&msg),
         oob_close_modal("bulk-modal"),
-        oob_app_refresh(st).await
+        oob_app_refresh(st, headers).await
     ))
 }
 
@@ -979,7 +1022,11 @@ fn skip_note(skipped: usize) -> String {
 }
 
 /// POST /repos/bulk: apply one action to the repositories selected in the UI.
-async fn bulk_action(State(st): State<Arc<AppState>>, Form(form): Form<BulkForm>) -> Response {
+async fn bulk_action(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<BulkForm>,
+) -> Response {
     let rels: Vec<String> = serde_json::from_str::<Vec<String>>(&form.repos)
         .unwrap_or_default()
         .into_iter()
@@ -990,11 +1037,11 @@ async fn bulk_action(State(st): State<Arc<AppState>>, Form(form): Form<BulkForm>
         return bulk_toast(false, "Select at least one repository");
     }
     match form.action.as_str() {
-        "refresh" => bulk_refresh(&st, rels).await,
-        "tag_add" => bulk_tag(&st, &rels, &form.tag, true).await,
-        "tag_remove" => bulk_tag(&st, &rels, &form.tag, false).await,
-        "move" => bulk_move(&st, &rels, &form.folder).await,
-        "delete" => bulk_delete(&st, &rels, form.files == "1").await,
+        "refresh" => bulk_refresh(&st, rels, &headers).await,
+        "tag_add" => bulk_tag(&st, &rels, &form.tag, true, &headers).await,
+        "tag_remove" => bulk_tag(&st, &rels, &form.tag, false, &headers).await,
+        "move" => bulk_move(&st, &rels, &form.folder, &headers).await,
+        "delete" => bulk_delete(&st, &rels, form.files == "1", &headers).await,
         _ => bulk_toast(false, "Unknown bulk action"),
     }
 }
@@ -1055,6 +1102,7 @@ async fn bulk_edit_modal(State(st): State<Arc<AppState>>) -> Response {
 /// to every selected repo. Blank fields leave that value unchanged.
 async fn bulk_edit_save(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let rels: Vec<String> = serde_json::from_str::<Vec<String>>(
@@ -1143,24 +1191,25 @@ async fn bulk_edit_save(
     edit_done(
         &st,
         format!("Updated {changed} repositories{}", skip_note(skipped)),
+        &headers,
     )
     .await
 }
 
 /// Success toast + close the shared edit modal + refresh the grid.
-async fn edit_done(st: &Arc<AppState>, msg: String) -> Response {
+async fn edit_done(st: &Arc<AppState>, msg: String, headers: &HeaderMap) -> Response {
     html(format!(
         r#"<div class="job-status ok">{}</div>{}{}"#,
         html_escape(&msg),
         oob_close_modal("repo-edit-modal"),
-        oob_app_refresh(st).await
+        oob_app_refresh(st, headers).await
     ))
 }
 
 /// Queue a refresh for each selected repo. A coordinator task takes permits
 /// from the shared semaphore, so a bulk refresh honours `max_concurrent`
 /// instead of starting every clone at once.
-async fn bulk_refresh(st: &Arc<AppState>, rels: Vec<String>) -> Response {
+async fn bulk_refresh(st: &Arc<AppState>, rels: Vec<String>, headers: &HeaderMap) -> Response {
     let total = rels.len();
     let st2 = st.clone();
     tokio::spawn(async move {
@@ -1173,7 +1222,7 @@ async fn bulk_refresh(st: &Arc<AppState>, rels: Vec<String>) -> Response {
         }
     });
     tracing::info!(count = total, "bulk refresh queued");
-    bulk_done(st, format!("Refresh queued for {total} repositories")).await
+    bulk_done(st, format!("Refresh queued for {total} repositories"), headers).await
 }
 
 /// Add or remove one tag in a repo manifest. `Ok(true)` when the file changed.
@@ -1202,7 +1251,7 @@ async fn edit_tags(st: &Arc<AppState>, rel: &str, tag: &str, add: bool) -> Resul
     Ok(true)
 }
 
-async fn bulk_tag(st: &Arc<AppState>, rels: &[String], tag: &str, add: bool) -> Response {
+async fn bulk_tag(st: &Arc<AppState>, rels: &[String], tag: &str, add: bool, headers: &HeaderMap) -> Response {
     let tag = tag.trim();
     if tag.is_empty() {
         return bulk_toast(false, "Enter a tag first");
@@ -1225,10 +1274,10 @@ async fn bulk_tag(st: &Arc<AppState>, rels: &[String], tag: &str, add: bool) -> 
     st.reindex().await.ok();
     let verb = if add { "added to" } else { "removed from" };
     tracing::info!(tag, add, changed, skipped, "bulk tag applied");
-    bulk_done(st, format!("Tag '{tag}' {verb} {changed} repositories{}", skip_note(skipped))).await
+    bulk_done(st, format!("Tag '{tag}' {verb} {changed} repositories{}", skip_note(skipped)), headers).await
 }
 
-async fn bulk_move(st: &Arc<AppState>, rels: &[String], folder: &str) -> Response {
+async fn bulk_move(st: &Arc<AppState>, rels: &[String], folder: &str, headers: &HeaderMap) -> Response {
     let folder = folder.trim().trim_matches('/').to_string();
     let mut moved = 0usize;
     let mut skipped = 0usize;
@@ -1251,10 +1300,10 @@ async fn bulk_move(st: &Arc<AppState>, rels: &[String], folder: &str) -> Respons
     st.reindex().await.ok();
     let dest = if folder.is_empty() { "the root".to_string() } else { format!("/{folder}") };
     tracing::info!(folder = %folder, moved, skipped, "bulk move done");
-    bulk_done(st, format!("Moved {moved} repositories to {dest}{}", skip_note(skipped))).await
+    bulk_done(st, format!("Moved {moved} repositories to {dest}{}", skip_note(skipped)), headers).await
 }
 
-async fn bulk_delete(st: &Arc<AppState>, rels: &[String], delete_files: bool) -> Response {
+async fn bulk_delete(st: &Arc<AppState>, rels: &[String], delete_files: bool, headers: &HeaderMap) -> Response {
     let mut deleted = 0usize;
     let mut skipped = 0usize;
     for rel in rels {
@@ -1278,7 +1327,7 @@ async fn bulk_delete(st: &Arc<AppState>, rels: &[String], delete_files: bool) ->
     st.reindex().await.ok();
     let kept = if delete_files { "with their files" } else { "(files kept)" };
     tracing::info!(deleted, skipped, delete_files, "bulk delete done");
-    bulk_done(st, format!("Removed {deleted} repositories {kept}{}", skip_note(skipped))).await
+    bulk_done(st, format!("Removed {deleted} repositories {kept}{}", skip_note(skipped)), headers).await
 }
 
 /// GET /folders/new: the create form (parent dropdown from the index).
@@ -1369,6 +1418,7 @@ struct FolderCreateForm {
 /// POST /folders/create: mkdir + folder.json, then refresh the sidebar via OOB.
 async fn folders_create(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<FolderCreateForm>,
 ) -> Response {
     let err = |msg: String| html(format!(r#"<div class="import-error">{msg}</div>"#));
@@ -1413,7 +1463,7 @@ async fn folders_create(
         "{}{}{}",
         oob_close_modal("folder-modal"),
         oob_toast("Folder created"),
-        oob_app_refresh(&st).await
+        oob_app_refresh(&st, &headers).await
     ))
 }
 
@@ -1428,6 +1478,7 @@ struct FolderUpdateForm {
 /// POST /folders/update: rename, set icon, or delete (only when empty).
 async fn folders_update(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<FolderUpdateForm>,
 ) -> Response {
     let err = |msg: String| html(format!(r#"<div class="import-error">{msg}</div>"#));
@@ -1457,7 +1508,7 @@ async fn folders_update(
             "{}{}{}",
             oob_close_modal("folder-modal"),
             oob_toast("Folder deleted"),
-            oob_app_refresh(&st).await
+            oob_app_refresh(&st, &headers).await
         ));
     }
 
@@ -1488,7 +1539,7 @@ async fn folders_update(
         "{}{}{}",
         oob_close_modal("folder-modal"),
         oob_toast("Folder saved"),
-        oob_app_refresh(&st).await
+        oob_app_refresh(&st, &headers).await
     ))
 }
 
