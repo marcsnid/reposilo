@@ -552,6 +552,7 @@ pub async fn import_one(
             stars: None,
             color: None,
             auto_color: None,
+            favorite: false,
             unidentified: unknown,
             schema: crate::migrations::SCHEMA_VERSION,
         }

@@ -52,6 +52,18 @@ fn lang_class(name: &str) -> &'static str {
     }
 }
 
+/// Human-readable name for a forge id (the raw value stays on the manifest).
+fn forge_label(forge: &str) -> &'static str {
+    match forge {
+        "github" => "GitHub",
+        "gitlab" => "GitLab",
+        "forgejo" => "Forgejo",
+        "codeberg" => "Codeberg",
+        "gitea" => "Gitea",
+        _ => "remote",
+    }
+}
+
 /// User-selectable badge colors: (manifest key, label, CSS dot modifier).
 pub const COLOR_CHOICES: &[(&str, &str, &str)] = &[
     ("red", "Red", "dot-0"),
@@ -235,6 +247,10 @@ pub struct RepoCard {
     pub rel: String,
     pub name: String,
     pub forge: String,
+    /// Human-readable forge name ("GitHub", "GitLab", …, "remote").
+    pub forge_label: String,
+    /// User-marked favorite; favorited repos sort to the front of the grid.
+    pub favorite: bool,
     /// Origin URL (empty for unidentified imports), used by the card's
     /// "open origin" quick action.
     pub origin: String,
@@ -255,6 +271,12 @@ pub struct RepoCard {
     pub color_class: String, // "dot-N" or empty (detail header)
     pub tint: String,        // resolved #rrggbb tint for the card
     pub has_icon: bool,      // stored owner avatar
+}
+
+#[derive(Template)]
+#[template(path = "repo_card.html")]
+pub struct RepoCardT {
+    pub r: RepoCard,
 }
 
 #[derive(Debug, Clone)]
@@ -436,6 +458,8 @@ pub async fn build_list_ctx(
     if !folder.is_empty() {
         entries.retain(|r| r.rel == folder || r.rel.starts_with(&format!("{folder}/")));
     }
+    // favorites first; the stable sort keeps the index's order inside each group
+    entries.sort_by_key(|r| !r.manifest.favorite);
 
     // repo cards: one page at a time, in the index's stable order
     let total = entries.len();
@@ -443,69 +467,7 @@ pub async fn build_list_ctx(
     let end = (offset + REPO_PAGE_SIZE).min(total);
     let repos: Vec<RepoCard> = entries[offset..end]
         .iter()
-        .map(|r| {
-            let total_bytes: u64 = r
-                .branch_snapshots
-                .iter()
-                .chain(r.releases.iter())
-                .map(|e| e.sidecar.zip.bytes)
-                .sum();
-            RepoCard {
-                rel: r.rel.clone(),
-                name: r
-                    .manifest
-                    .display_name
-                    .clone()
-                    .unwrap_or_else(|| r.manifest.name.clone()),
-                forge: r.manifest.forge.clone(),
-                origin: r.manifest.origin.clone().unwrap_or_default(),
-                description: r.manifest.description.clone().unwrap_or_default(),
-                tags: r
-                    .manifest
-                    .tags
-                    .iter()
-                    .map(|t| TagUrl { tag: t.clone(), url: page_url(&with(tags, t), q, folder) })
-                    .collect(),
-                remote_gone: r.manifest.remote_state.as_deref() == Some("unavailable"),
-                remote_dead: r.manifest.remote_state.as_deref() == Some("dead"),
-                branch: r.manifest.default_branch.clone(),
-                language: r.manifest.language.clone().unwrap_or_default(),
-                lang_class: r.manifest.language.as_deref().map(lang_class).unwrap_or_default().to_string(),
-                snapshot_count: r.branch_snapshots.len(),
-                release_count: r.releases.len(),
-                latest_release: r.releases.first().and_then(|e| e.sidecar.version.clone()).unwrap_or_default(),
-                last_archived: r
-                    .branch_snapshots
-                    .first()
-                    .map(|e| e.sidecar.archived_at.chars().take(10).collect())
-                    .unwrap_or_else(|| "-".into()),
-                last_archived_ago: r
-                    .branch_snapshots
-                    .first()
-                    .and_then(|e| humanize_ago(&e.sidecar.archived_at))
-                    .map(|(h, _)| h)
-                    .unwrap_or_else(|| "never".into()),
-                size_human: human_bytes(total_bytes),
-                color: r.manifest.color.clone().unwrap_or_default(),
-                color_class: r
-                    .manifest
-                    .color
-                    .as_deref()
-                    .and_then(color_class)
-                    .unwrap_or_default()
-                    .to_string(),
-                tint: if color_on {
-                    resolve_tint(
-                        r.manifest.color.as_deref(),
-                        r.manifest.auto_color.as_deref(),
-                        &r.rel,
-                    )
-                } else {
-                    String::new()
-                },
-                has_icon: r.has_icon,
-            }
-        })
+        .map(|r| build_repo_card(r, tags, q, folder, color_on))
         .collect();
 
     // sidebar: folders at any nesting depth, with icons
@@ -584,6 +546,86 @@ pub async fn build_list_ctx(
     }
 }
 
+/// One card of the grid, built from an index entry. The filters feed the tag
+/// links so they toggle against the view the user is looking at.
+fn build_repo_card(
+    r: &crate::index::RepoEntry,
+    tags: &[String],
+    q: &str,
+    folder: &str,
+    color_on: bool,
+) -> RepoCard {
+    let total_bytes: u64 = r
+        .branch_snapshots
+        .iter()
+        .chain(r.releases.iter())
+        .map(|e| e.sidecar.zip.bytes)
+        .sum();
+    RepoCard {
+        rel: r.rel.clone(),
+        name: r.manifest.display_name.clone().unwrap_or_else(|| r.manifest.name.clone()),
+        forge: r.manifest.forge.clone(),
+        forge_label: forge_label(&r.manifest.forge).to_string(),
+        favorite: r.manifest.favorite,
+        origin: r.manifest.origin.clone().unwrap_or_default(),
+        description: r.manifest.description.clone().unwrap_or_default(),
+        tags: r
+            .manifest
+            .tags
+            .iter()
+            .map(|t| TagUrl { tag: t.clone(), url: page_url(&with(tags, t), q, folder) })
+            .collect(),
+        remote_gone: r.manifest.remote_state.as_deref() == Some("unavailable"),
+        remote_dead: r.manifest.remote_state.as_deref() == Some("dead"),
+        branch: r.manifest.default_branch.clone(),
+        language: r.manifest.language.clone().unwrap_or_default(),
+        lang_class: r.manifest.language.as_deref().map(lang_class).unwrap_or_default().to_string(),
+        snapshot_count: r.branch_snapshots.len(),
+        release_count: r.releases.len(),
+        latest_release: r.releases.first().and_then(|e| e.sidecar.version.clone()).unwrap_or_default(),
+        last_archived: r
+            .branch_snapshots
+            .first()
+            .map(|e| e.sidecar.archived_at.chars().take(10).collect())
+            .unwrap_or_else(|| "-".into()),
+        last_archived_ago: r
+            .branch_snapshots
+            .first()
+            .and_then(|e| humanize_ago(&e.sidecar.archived_at))
+            .map(|(h, _)| h)
+            .unwrap_or_else(|| "never".into()),
+        size_human: human_bytes(total_bytes),
+        color: r.manifest.color.clone().unwrap_or_default(),
+        color_class: r
+            .manifest
+            .color
+            .as_deref()
+            .and_then(color_class)
+            .unwrap_or_default()
+            .to_string(),
+        tint: if color_on {
+            resolve_tint(r.manifest.color.as_deref(), r.manifest.auto_color.as_deref(), &r.rel)
+        } else {
+            String::new()
+        },
+        has_icon: r.has_icon,
+    }
+}
+
+/// The card for a single repo, for in-place swaps (e.g. the favorite toggle).
+/// Returns None when the repo is not in the index.
+pub async fn card_for(
+    st: &Arc<AppState>,
+    rel: &str,
+    tags: &[String],
+    q: &str,
+    folder: &str,
+) -> Option<RepoCard> {
+    let repo = st.find_repo(rel).await?;
+    let color_on = st.cfg().await.ui.color;
+    Some(build_repo_card(&repo, tags, q, folder, color_on))
+}
+
 // ---------- detail view ----------
 
 #[derive(Debug, Clone)]
@@ -658,6 +700,8 @@ pub struct DetailCtx {
     pub name: String,
     pub origin: String,
     pub forge: String,
+    /// Human-readable forge name ("GitHub", "GitLab", …, "remote").
+    pub forge_label: String,
     pub description: String,
     pub notes: String,
     pub tags: Vec<String>,
@@ -928,6 +972,7 @@ pub async fn build_detail_ctx(st: &Arc<AppState>, repo: &crate::index::RepoEntry
             .unwrap_or_else(|| m.name.clone()),
         origin: m.origin.clone().unwrap_or_default(),
         forge: m.forge.clone(),
+        forge_label: forge_label(&m.forge).to_string(),
         description: m.description.clone().unwrap_or_default(),
         notes: m.notes.clone().unwrap_or_default(),
         folder,
@@ -1454,6 +1499,9 @@ pub struct NotifView {
     pub has_icon: bool,  // stored owner avatar, shown on the left
     /// Draw the "older than a week ago" divider before this row.
     pub show_week_divider: bool,
+    /// True when the notification's repo is favorited; drives the row's corner
+    /// ribbon, matching the favorited card marker in the grid.
+    pub favorite: bool,
 }
 
 /// Short, human label for a notification kind, shown as a text badge.
@@ -1514,16 +1562,19 @@ pub fn normalize_notif_filter(kind: &str) -> &'static str {
         "release" => "release",
         "snapshot" => "snapshot",
         "error" => "error",
+        "fav" => "fav",
         _ => "",
     }
 }
 
-/// True when a notification kind belongs to the given filter.
-fn notif_matches(filter: &str, kind: &str) -> bool {
+/// True when a notification kind belongs to the given filter. `faved` marks
+/// notifications whose repo is favorited; only the "fav" filter reads it.
+fn notif_matches(filter: &str, kind: &str, faved: bool) -> bool {
     match filter {
         "release" => kind == "new_release",
         "snapshot" => kind == "new_snapshot",
         "error" => matches!(kind, "remote_gone" | "corrupt"),
+        "fav" => faved,
         _ => true,
     }
 }
@@ -1549,13 +1600,16 @@ fn notif_tabs(
     all: &[crate::server::Notification],
     active: &str,
     cutoff: OffsetDateTime,
+    favs: &std::collections::HashSet<String>,
 ) -> Vec<NotifTab> {
     let count = |filter: &str| {
         all.iter()
-            .filter(|n| notif_matches(filter, &n.kind) && notif_recent(&n.at, cutoff))
+            .filter(|n| {
+                notif_matches(filter, &n.kind, favs.contains(&n.repo)) && notif_recent(&n.at, cutoff)
+            })
             .count()
     };
-    [("", "All"), ("release", "Releases"), ("snapshot", "Snapshots"), ("error", "Errors")]
+    [("", "All"), ("fav", "Favorites"), ("release", "Releases"), ("snapshot", "Snapshots"), ("error", "Errors")]
         .iter()
         .map(|(key, label)| {
             let url = if key.is_empty() {
@@ -1586,13 +1640,14 @@ pub async fn build_notifications_ctx(
     let color_on = st.cfg().await.ui.color;
     let all: Vec<crate::server::Notification> = st.notifications.lock().await.items.to_vec();
     let (cutoff, week_text) = notif_week_cutoff(week);
-    let tabs = notif_tabs(&all, filter, cutoff);
 
     // Resolve each notification's repo tint, icon and display name once, so the
-    // marker and avatar on the left match the repo's card.
-    let lookup: std::collections::HashMap<String, (String, bool, String)> = {
+    // marker and avatar on the left match the repo's card. The favorite set
+    // rides the same index snapshot so the tab counts and the rows agree.
+    let (lookup, favs) = {
         let idx = st.index.read().await;
-        idx.repos
+        let lookup: std::collections::HashMap<String, (String, bool, String)> = idx
+            .repos
             .iter()
             .map(|r| {
                 let tint = resolve_tint(
@@ -1602,12 +1657,20 @@ pub async fn build_notifications_ctx(
                 );
                 (r.rel.clone(), (tint, r.has_icon, r.manifest.name.clone()))
             })
-            .collect()
+            .collect();
+        let favs: std::collections::HashSet<String> = idx
+            .repos
+            .iter()
+            .filter(|r| r.manifest.favorite)
+            .map(|r| r.rel.clone())
+            .collect();
+        (lookup, favs)
     };
+    let tabs = notif_tabs(&all, filter, cutoff, &favs);
 
     let filtered: Vec<&crate::server::Notification> = all
         .iter()
-        .filter(|n| notif_matches(filter, &n.kind))
+        .filter(|n| notif_matches(filter, &n.kind, favs.contains(&n.repo)))
         .collect();
     let total = filtered.len();
     // The divider goes right before the first item older than the week window,
@@ -1657,6 +1720,9 @@ pub async fn build_notifications_ctx(
                 tint,
                 has_icon,
                 show_week_divider: show_divider && boundary == Some(offset + i),
+                // favs rides the same index snapshot as the tab counts; repo-less
+                // notifications (e.g. "corrupt") match nothing and stay false.
+                favorite: favs.contains(&n.repo),
             }
         })
         .collect();

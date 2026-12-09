@@ -735,6 +735,7 @@ fn repo_json(repo: &RepoEntry, detail: bool) -> Value {
         "display_name": m.display_name,
         "origin": m.origin,
         "forge": m.forge,
+        "favorite": m.favorite,
         "tags": m.tags,
         "language": m.language,
         "description": m.description,
@@ -1214,6 +1215,16 @@ fn branch_snapshot_notification_title(
     }
 }
 
+/// Notification title for an unreachable remote. A remote that crossed the
+/// dead_after_days window is no longer retried, so the wording differs.
+fn remote_unreachable_title(dead: bool) -> &'static str {
+    if dead {
+        "remote unreachable, marked dead"
+    } else {
+        "remote unreachable, retrying later"
+    }
+}
+
 /// Shared background job for manual + scheduled refreshes.
 /// Caller must have locked the repo via try_lock_repo; the job unlocks when
 /// it finishes. An optional semaphore permit bounds scheduler concurrency.
@@ -1280,14 +1291,8 @@ pub async fn spawn_refresh_job(
                     fields.push("new_snapshots");
                 }
                 if summary.remote_unavailable {
-                    st.push_notification(
-                        "remote_gone",
-                        &rel,
-                        "remote unreachable; local copy intact".to_string(),
-                        None,
-                        None,
-                    )
-                    .await;
+                    let title = remote_unreachable_title(summary.remote_dead);
+                    st.push_notification("remote_gone", &rel, title.to_string(), None, None).await;
                     fields.push("remote_gone");
                 }
                 let _ = st.reindex().await;
@@ -1979,6 +1984,12 @@ mod tests {
     }
 
     #[test]
+    fn remote_unreachable_title_tracks_the_dead_state() {
+        assert_eq!(remote_unreachable_title(true), "remote unreachable, marked dead");
+        assert_eq!(remote_unreachable_title(false), "remote unreachable, retrying later");
+    }
+
+    #[test]
     fn verify_due_tracks_the_interval() {
         assert!(verify_is_due(None, 7), "never checked is due");
         assert!(!verify_is_due(Some(&rfc_days_ago(0)), 7));
@@ -2153,6 +2164,7 @@ mod tests {
             stars: None,
             color: None,
             auto_color: None,
+            favorite: false,
             unidentified: false,
             schema: 0,
         }

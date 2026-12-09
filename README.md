@@ -23,7 +23,8 @@ goes away.
 - Imports folders of zipped repos, detecting origins offline from `.git/config`,
   package manifests, and READMEs, with GitHub search and llama.cpp as fallbacks.
 - Organizes with tags, folders, and search, plus language detection and optional
-  llama.cpp auto-tagging.
+  llama.cpp auto-tagging. Starred repos sort to the front of the grid and can be
+  filtered in the notification list.
 - Notifies on new releases with the changelog, supports an optional webhook, and
   can download release binaries for the platforms you choose.
 - Verifies the archive on demand or on a schedule, hashing every zip against its

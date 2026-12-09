@@ -42,6 +42,7 @@ fn templates_render_balanced_divs() {
         ("index", include_str!("../templates/index.html")),
         ("app", include_str!("../templates/app.html")),
         ("repo_grid", include_str!("../templates/repo_grid.html")),
+        ("repo_card", include_str!("../templates/repo_card.html")),
         ("fragment", include_str!("../templates/fragment.html")),
         ("detail", include_str!("../templates/repo_detail.html")),
         ("repo_edit", include_str!("../templates/repo_edit.html")),
@@ -578,6 +579,52 @@ async fn drag_move_and_add_with_folder() -> Result<()> {
         .text()
         .await?;
     assert!(body.contains("invalid folder path"), "{body}");
+
+    Ok(())
+}
+
+/// Regression: an OOB #app refresh after a repo action must rebuild the grid
+/// with the filters of the page the request came from (hx-current-url), not
+/// drop back to the unfiltered list.
+#[tokio::test]
+async fn oob_app_refresh_after_move_keeps_active_filters() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("archive");
+    write_min_repo(&root, "webproj", "webproj");
+    write_min_repo(&root, "other", "other");
+    let (base, _st) = spawn_server(test_cfg(&root)).await;
+    let client = reqwest::Client::new();
+
+    // tag webproj so the tags filter has something to match on
+    let tags_body = client
+        .post(format!("{base}/repos/webproj/tags"))
+        .form(&[("op", "add"), ("value", "webtest")])
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(tags_body.contains("webtest"), "{tags_body}");
+
+    // drag-and-drop move, as fired from a page filtered by #webtest + folder apps
+    let body = client
+        .post(format!("{base}/repos/move"))
+        .header("hx-current-url", "http://localhost/?tags=webtest&folder=apps")
+        .form(&[("rel", "webproj"), ("folder", "apps")])
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(body.contains("Repository moved"), "{body}");
+    assert!(body.contains(r#"<div id="app""#), "{body}");
+
+    // the active filter chips survive the refresh
+    assert!(body.contains(r#"class="chip active""#), "active chip missing: {body}");
+    assert!(body.contains("#webtest"), "tag chip missing: {body}");
+    assert!(body.contains("📁 apps"), "folder chip missing: {body}");
+
+    // the grid is filtered: only webproj (now inside apps/) is listed, not "other"
+    assert!(body.contains(r#"data-rel="apps/webproj""#), "moved repo missing: {body}");
+    assert!(!body.contains(r#"data-rel="other""#), "unfiltered repo leaked in: {body}");
 
     Ok(())
 }
@@ -1226,6 +1273,85 @@ async fn gallery_card_has_quick_actions() -> Result<()> {
         page.matches(r#"title="Open origin""#).count(),
         1,
         "only the repo with an origin gets the action: {page}"
+    );
+    Ok(())
+}
+
+/// POST /repos/{rel}/favorite flips the flag on the manifest on disk and
+/// hands back the card markup, so the grid can swap it in place.
+#[tokio::test]
+async fn favorite_toggle_flips_the_flag_and_returns_the_card() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("archive");
+    write_min_repo(&root, "owner-demo", "demo");
+    let (base, _st) = spawn_server(test_cfg(&root)).await;
+    let client = reqwest::Client::new();
+
+    // mark favorite: the manifest on disk flips and the card comes back
+    let resp = client
+        .post(format!("{base}/repos/owner-demo/favorite"))
+        .form(&[("on", "1")])
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await?;
+    assert!(body.contains(r#"data-rel="owner-demo""#), "card markup missing: {body}");
+    let m: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("owner-demo/repo.json"))?)?;
+    assert_eq!(m["favorite"], true);
+
+    // unmark: "0" clears the flag; false is skipped on serialize
+    let body = client
+        .post(format!("{base}/repos/owner-demo/favorite"))
+        .form(&[("on", "0")])
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(body.contains(r#"data-rel="owner-demo""#), "{body}");
+    let m: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("owner-demo/repo.json"))?)?;
+    assert_eq!(m.get("favorite"), None, "false favorite is omitted from the manifest");
+
+    // an unknown repo is a plain 404
+    let resp = client
+        .post(format!("{base}/repos/no-such-repo/favorite"))
+        .form(&[("on", "1")])
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 404);
+
+    Ok(())
+}
+
+/// Favorited repos ride to the front of the grid, with the index's stable
+/// order kept inside each group.
+#[tokio::test]
+async fn favorited_repos_sort_first_in_the_grid() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("archive");
+    write_min_repo(&root, "aaa-plain", "plain");
+    write_min_repo(&root, "zzz-fav", "fav");
+    let (base, _st) = spawn_server(test_cfg(&root)).await;
+    let client = reqwest::Client::new();
+
+    let pos = |html: &str, rel: &str| html.find(rel).expect("repo in grid");
+    let page = client.get(format!("{base}/")).send().await?.text().await?;
+    assert!(
+        pos(&page, "aaa-plain") < pos(&page, "zzz-fav"),
+        "plain index order before any favoriting"
+    );
+
+    client
+        .post(format!("{base}/repos/zzz-fav/favorite"))
+        .form(&[("on", "1")])
+        .send()
+        .await?;
+
+    let page = client.get(format!("{base}/")).send().await?.text().await?;
+    assert!(
+        pos(&page, "zzz-fav") < pos(&page, "aaa-plain"),
+        "the favorited repo must lead the grid"
     );
     Ok(())
 }
@@ -2074,6 +2200,46 @@ async fn notifications_deep_link_and_kind_tabs() -> Result<()> {
         .await?;
     assert!(more.contains("release one"), "{more}");
     assert!(!more.contains("snap one"), "{more}");
+    Ok(())
+}
+
+/// The Favorites tab narrows the list to notifications whose repo is favorited
+/// in the index, and the tab strip always offers it.
+#[tokio::test]
+async fn notifications_favorites_filter() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("archive");
+    fs::create_dir_all(&root)?;
+    write_min_repo(&root, "owner-fav", "fav");
+    write_min_repo(&root, "owner-plain", "plain");
+    let (base, st) = spawn_server(test_cfg(&root)).await;
+    let client = reqwest::Client::new();
+
+    st.push_notification("new_release", "owner-fav", "fav release".into(), None, None).await;
+    st.push_notification("new_release", "owner-plain", "plain release".into(), None, None).await;
+    st.push_notification("corrupt", "", "bad zip".into(), None, None).await;
+
+    client
+        .post(format!("{base}/repos/owner-fav/favorite"))
+        .form(&[("on", "1")])
+        .send()
+        .await?;
+
+    let page = client.get(format!("{base}/notifications")).send().await?.text().await?;
+    assert!(
+        page.contains("Favorites <span class=\"count\" title=\"notifications in the past week\">1</span>"),
+        "{page}"
+    );
+
+    let fav = client
+        .get(format!("{base}/notifications?kind=fav"))
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(fav.contains("fav release"), "{fav}");
+    assert!(!fav.contains("plain release"), "non-favorited repo leaked: {fav}");
+    assert!(!fav.contains("bad zip"), "repo-less notification leaked: {fav}");
     Ok(())
 }
 
