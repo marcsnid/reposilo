@@ -1428,8 +1428,8 @@ async fn spawn_verify_job_inner(st: &Arc<AppState>, scheduled: bool) -> u64 {
 /// folder to its owner-repo slug (promoting _unknown/ entries), updates the
 /// manifest, and reindexes. Returns the (possibly new) rel path.
 pub async fn assign_origin(st: &Arc<AppState>, repo: &RepoEntry, origin: &str) -> Result<String, ApiError> {
-    let origin = origin.trim();
-    let info = crate::forge::detect(origin).map_err(|e| ApiError::bad_request(format!("invalid origin: {e:#}")))?;
+    let origin = crate::forge::canonical_origin(origin.trim());
+    let info = crate::forge::detect(&origin).map_err(|e| ApiError::bad_request(format!("invalid origin: {e:#}")))?;
     let mut manifest = repo.manifest.clone();
 
     // promote/relocate to the flat owner-repo slug
@@ -1465,7 +1465,7 @@ pub async fn assign_origin(st: &Arc<AppState>, repo: &RepoEntry, origin: &str) -
         }
     }
 
-    manifest.origin = Some(origin.to_string());
+    manifest.origin = Some(origin);
     manifest.forge = info.kind.id().to_string();
     manifest.name = info.name.clone();
     manifest.unidentified = false;

@@ -639,3 +639,58 @@ async fn add_archives_a_release_prefixed_tag() -> Result<()> {
     assert_eq!(sc.version.as_deref(), Some("2.1.0"), "the display version is canonical");
     Ok(())
 }
+
+#[tokio::test]
+async fn radicle_add_and_refresh_use_local_storage_offline() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let archive = tmp.path().join("archive");
+    fs::create_dir_all(&archive)?;
+
+    let home_path = tmp.path().join("radicle");
+    let home = radicle::profile::Home::new(&home_path).unwrap();
+    let profile = radicle::Profile::init(
+        home,
+        radicle::node::Alias::new("tester"),
+        None,
+        radicle::crypto::Seed::new([7u8; 32]),
+    )
+    .unwrap();
+    let signer = profile.signer().unwrap();
+    let (rid, _, _, _) = radicle::test::fixtures::project(
+        tmp.path().join("work"),
+        &profile.storage,
+        &signer,
+    )
+    .unwrap();
+    let rid = rid.canonical();
+    let origin = format!("rad://{rid}");
+
+    let mut cfg = test_cfg(&archive);
+    cfg.radicle.home = Some(home_path.to_string_lossy().into_owned());
+    cfg.radicle.socket = Some(tmp.path().join("no-node.sock").to_string_lossy().into_owned());
+    let archiver = Archiver::new(cfg);
+    let repo_dir = archiver.add_repo(&origin, &[], None).await?;
+
+    assert_eq!(repo_dir, archive.join(format!("radicle-{rid}")));
+    let manifest = read_json::<reposilo::types::RepoManifest>(&repo_dir.join("repo.json"))?;
+    assert_eq!(manifest.forge, "radicle");
+    assert_eq!(manifest.origin.as_deref(), Some(origin.as_str()));
+    assert_eq!(manifest.name, "acme");
+    assert_eq!(manifest.default_branch, "master");
+
+    let branch_dir = repo_dir.join("branch").join("master");
+    let zips: Vec<_> = fs::read_dir(&branch_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "zip"))
+        .collect();
+    assert_eq!(zips.len(), 1);
+    let sidecar = read_json::<reposilo::types::SnapshotSidecar>(&zips[0].with_extension("json"))?;
+    assert_eq!(sidecar.origin, origin);
+
+    let summary = archiver.refresh_repo(&repo_dir).await?;
+    assert!(!summary.new_branch_snapshot);
+    assert!(summary.new_release.is_none());
+    assert!(!summary.remote_unavailable);
+    Ok(())
+}
