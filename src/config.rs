@@ -18,6 +18,7 @@ pub struct Config {
     pub github: GithubCfg,
     pub gitlab: ForgeTokenCfg,
     pub forgejo: ForgeTokenCfg,
+    pub radicle: RadicleCfg,
     pub releases: ReleasesCfg,
     pub remote: RemoteCfg,
     pub cache: CacheCfg,
@@ -265,6 +266,49 @@ pub struct ForgeTokenCfg {
 impl ForgeTokenCfg {
     pub fn resolved_token(&self) -> Option<String> {
         resolve_token(self.token.as_deref())
+    }
+}
+
+/// Local Radicle profile and node connection.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RadicleCfg {
+    /// Path to the Radicle home directory (profile, keys, storage).
+    /// Defaults to $RAD_HOME, then ~/.radicle.
+    pub home: Option<String>,
+    /// Path to the Radicle node control socket.
+    /// Defaults to <home>/node/control.sock.
+    pub socket: Option<String>,
+}
+
+impl RadicleCfg {
+    pub fn resolved_home(&self) -> PathBuf {
+        if let Some(home) = &self.home {
+            return PathBuf::from(home);
+        }
+        if let Ok(home) = std::env::var("RAD_HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home);
+            }
+        }
+        match std::env::var("HOME") {
+            Ok(home) => PathBuf::from(home).join(".radicle"),
+            Err(_) => PathBuf::from(".radicle"),
+        }
+    }
+
+    pub fn resolved_socket(&self) -> PathBuf {
+        if let Some(socket) = &self.socket {
+            return PathBuf::from(socket);
+        }
+        if self.home.is_none() {
+            if let Ok(socket) = std::env::var("RAD_SOCKET") {
+                if !socket.is_empty() {
+                    return PathBuf::from(socket);
+                }
+            }
+        }
+        self.resolved_home().join("node").join("control.sock")
     }
 }
 
@@ -556,6 +600,42 @@ mod tests {
         assert_eq!(explicit.notifications.keep_days, 30);
         let off: Config = toml::from_str("[notifications]\nkeep_days = 0\n").unwrap();
         assert_eq!(off.notifications.keep_days, 0);
+    }
+
+    #[test]
+    fn radicle_defaults_parse_without_section() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.radicle.home.is_none());
+        assert!(cfg.radicle.socket.is_none());
+    }
+
+    #[test]
+    fn radicle_home_and_socket_parse() {
+        let cfg: Config = toml::from_str(
+            "[radicle]\nhome = \"/tmp/radicle-home\"\nsocket = \"/tmp/radicle.sock\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.radicle.home.as_deref(), Some("/tmp/radicle-home"));
+        assert_eq!(cfg.radicle.socket.as_deref(), Some("/tmp/radicle.sock"));
+    }
+
+    #[test]
+    fn radicle_explicit_home_resolves_default_socket() {
+        let cfg = RadicleCfg { home: Some("/tmp/radicle-home".into()), socket: None };
+        assert_eq!(cfg.resolved_home(), PathBuf::from("/tmp/radicle-home"));
+        assert_eq!(
+            cfg.resolved_socket(),
+            PathBuf::from("/tmp/radicle-home/node/control.sock")
+        );
+    }
+
+    #[test]
+    fn radicle_explicit_socket_wins() {
+        let cfg = RadicleCfg {
+            home: Some("/tmp/radicle-home".into()),
+            socket: Some("/tmp/explicit-radicle.sock".into()),
+        };
+        assert_eq!(cfg.resolved_socket(), PathBuf::from("/tmp/explicit-radicle.sock"));
     }
 
     #[test]
