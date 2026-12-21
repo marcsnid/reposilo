@@ -17,6 +17,7 @@ pub mod llm;
 pub mod metrics;
 pub mod migrations;
 pub mod platform;
+pub mod radicle;
 pub mod ratelimit;
 pub mod releaseapi;
 pub mod server;
