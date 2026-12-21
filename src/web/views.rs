@@ -58,6 +58,7 @@ fn forge_label(forge: &str) -> &'static str {
         "github" => "GitHub",
         "gitlab" => "GitLab",
         "forgejo" => "Forgejo",
+        "radicle" => "Radicle",
         "codeberg" => "Codeberg",
         "gitea" => "Gitea",
         _ => "remote",
@@ -1231,6 +1232,7 @@ pub struct SettingsCtx {
     // read-only info
     pub bind: String,
     pub archive_root: String,
+    pub radicle_identity: String,
     // archive schema
     pub schema_version: u32,
     pub outdated_repos: usize,
@@ -1348,6 +1350,9 @@ pub fn settings_ctx_from(cfg: &crate::config::Config, saved: bool, outdated_repo
         verify_interval_days: cfg.verify.interval_days.to_string(),
         bind: cfg.server.bind.clone(),
         archive_root: cfg.archive.root.clone(),
+        radicle_identity: crate::radicle::status(cfg)
+            .map(|s| format!("{} ({})", s.alias, s.did))
+            .unwrap_or_else(|| "not configured".to_string()),
         schema_version: crate::migrations::SCHEMA_VERSION,
         outdated_repos,
         llm_enabled: cfg.llm.enabled,

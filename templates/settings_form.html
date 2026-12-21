@@ -157,7 +157,8 @@
     <div class="settings-row"><label>GitHub token</label><input type="text" value="{% if ctx.github_token_set %}set{% else %}not set{% endif %}" disabled></div>
     <div class="settings-row"><label>GitLab token</label><input type="text" value="{% if ctx.gitlab_token_set %}set{% else %}not set{% endif %}" disabled></div>
     <div class="settings-row"><label>Forgejo token</label><input type="text" value="{% if ctx.forgejo_token_set %}set{% else %}not set{% endif %}" disabled></div>
-    <p class="note">Tokens and the archive layout are set in the config file, not here. Tokens support <code>env:VAR</code> so the secret never lives in the file.</p>
+    <div class="settings-row"><label>Radicle identity</label><input type="text" value="{{ ctx.radicle_identity }}" disabled></div>
+    <p class="note">Tokens, the Radicle profile, and the archive layout are set in the config file, not here. Tokens support <code>env:VAR</code> so secrets stay out of the file. Radicle uses the local profile and node socket from <code>[radicle]</code>.</p>
   </section>
 
   <div class="settings-actions">
