@@ -445,3 +445,98 @@ async fn api_add_can_start_archive_only() -> Result<()> {
     assert_eq!(manifest["schedule"]["interval_days"], 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn radicle_api_add_and_refresh_use_local_storage_offline() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let archive = tmp.path().join("archive");
+    fs::create_dir_all(&archive)?;
+
+    let home_path = tmp.path().join("radicle");
+    let home = radicle::profile::Home::new(&home_path).unwrap();
+    let profile = radicle::Profile::init(
+        home,
+        radicle::node::Alias::new("tester"),
+        None,
+        radicle::crypto::Seed::new([7u8; 32]),
+    )
+    .unwrap();
+    let signer = profile.signer().unwrap();
+    let (rid, _, _, _) = radicle::test::fixtures::project(
+        tmp.path().join("work"),
+        &profile.storage,
+        &signer,
+    )
+    .unwrap();
+    let rid = rid.canonical();
+    let origin = format!("rad://{rid}");
+    let repo_path = format!("radicle-{rid}");
+
+    let mut cfg = test_cfg(&archive);
+    cfg.radicle.home = Some(home_path.to_string_lossy().into_owned());
+    cfg.radicle.socket = Some(tmp.path().join("no-node.sock").to_string_lossy().into_owned());
+    let (base, _st) = spawn_server(cfg).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{base}/api/repos"))
+        .json(&serde_json::json!({ "url": format!("rad:{rid}") }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 202);
+    let resp: Value = response.json().await?;
+    let job_id = resp["job_id"].as_u64().unwrap();
+    let job = wait_job(&base, job_id).await;
+    assert_eq!(job["status"], "done", "{job}");
+
+    let list: Value = client.get(format!("{base}/api/repos")).send().await?.json().await?;
+    assert_eq!(list["total"], 1);
+    let repo = &list["repos"][0];
+    assert_eq!(repo["path"], repo_path);
+    assert_eq!(repo["forge"], "radicle");
+    assert_eq!(repo["origin"].as_str(), Some(origin.as_str()));
+    assert_eq!(repo["name"], "acme");
+    assert_eq!(repo["default_branch"], "master");
+    assert_eq!(repo["branch_snapshot_count"], 1);
+
+    let detail: Value = client
+        .get(format!("{base}/api/repos/{repo_path}"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(detail["branch_snapshots"].as_array().unwrap().len(), 1);
+    let snapshot = &detail["branch_snapshots"][0];
+    if snapshot["origin"].is_null() {
+        let sidecar = archive
+            .join(&repo_path)
+            .join("branch/master")
+            .join(snapshot["file"].as_str().unwrap())
+            .with_extension("json");
+        let sidecar: Value = serde_json::from_str(&fs::read_to_string(sidecar)?)?;
+        assert_eq!(sidecar["origin"].as_str(), Some(origin.as_str()));
+    } else {
+        assert_eq!(snapshot["origin"].as_str(), Some(origin.as_str()));
+    }
+
+    let response = client
+        .post(format!("{base}/api/repos/{repo_path}/refresh"))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 202);
+    let resp: Value = response.json().await?;
+    let job_id = resp["job_id"].as_u64().unwrap();
+    let job = wait_job(&base, job_id).await;
+    assert_eq!(job["status"], "done", "{job}");
+
+    let detail: Value = client
+        .get(format!("{base}/api/repos/{repo_path}"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(detail["branch_snapshot_count"], 1);
+    assert_eq!(detail["branch_snapshots"].as_array().unwrap().len(), 1);
+    assert!(detail["remote_state"].is_null(), "{detail}");
+    Ok(())
+}
