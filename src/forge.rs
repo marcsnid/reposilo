@@ -1,6 +1,10 @@
 //! URL → forge detection and owner/repo extraction
 
+use std::str::FromStr;
+
 use anyhow::{bail, Context, Result};
+use radicle::identity::RepoId;
+use radicle::storage::git::transport::local::Url as RadicleUrl;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -8,6 +12,7 @@ pub enum ForgeKind {
     GitHub,
     GitLab,
     Forgejo,
+    Radicle,
     Generic,
 }
 
@@ -17,6 +22,7 @@ impl ForgeKind {
             Self::GitHub => "github",
             Self::GitLab => "gitlab",
             Self::Forgejo => "forgejo",
+            Self::Radicle => "radicle",
             Self::Generic => "generic",
         }
     }
@@ -29,12 +35,32 @@ pub struct ForgeInfo {
     pub name: String,
 }
 
+fn parse_radicle(url: &str) -> Result<RepoId> {
+    if url.starts_with("rad://") {
+        RadicleUrl::from_str(url)
+            .map(|u| u.repo)
+            .with_context(|| format!("invalid Radicle URL: {url}"))
+    } else {
+        RepoId::from_str(url).with_context(|| format!("invalid Radicle shorthand: {url}"))
+    }
+}
+
 /// Detect the forge type and extract owner/repo from a repo URL.
 /// Handles https://, ssh (git@host:path), file:// and plain local paths
 /// (the latter two count as Generic, which makes testing with local
 /// fixture remotes trivial).
 pub fn detect(url: &str) -> Result<ForgeInfo> {
-    let u = url.trim().trim_end_matches(".git");
+    let trimmed = url.trim();
+    if trimmed.starts_with("rad:") {
+        let repo = parse_radicle(trimmed)?;
+        return Ok(ForgeInfo {
+            kind: ForgeKind::Radicle,
+            owner: "radicle".to_string(),
+            name: repo.canonical(),
+        });
+    }
+
+    let u = trimmed.trim_end_matches(".git");
 
     let (host, path) = if let Some(rest) = u.strip_prefix("git@") {
         // scp-like ssh URL: git@github.com:owner/repo
@@ -68,9 +94,21 @@ pub fn detect(url: &str) -> Result<ForgeInfo> {
     Ok(ForgeInfo { kind, owner, name })
 }
 
+pub fn canonical_origin(url: &str) -> String {
+    if let Ok(info) = detect(url) {
+        if info.kind == ForgeKind::Radicle {
+            return format!("rad://{}", info.name);
+        }
+    }
+    url.trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REPO_ID: &str = "z2w8RArM3gaBXZxXhQUswE3hhLcss";
+    const NAMESPACE_ID: &str = "z6Mkifeb5NPS6j7JP72kEQEeuqMTpCAVcHsJi1C86jGTzHRi";
 
     #[test]
     fn github_https() {
@@ -115,5 +153,58 @@ mod tests {
     #[test]
     fn too_short_fails() {
         assert!(detect("https://github.com/onlyowner").is_err());
+    }
+
+    #[test]
+    fn radicle_url() {
+        let i = detect(&format!("rad://{REPO_ID}")).unwrap();
+        assert_eq!(i.kind, ForgeKind::Radicle);
+        assert_eq!(i.kind.id(), "radicle");
+        assert_eq!(i.owner, "radicle");
+        assert_eq!(i.name, REPO_ID);
+    }
+
+    #[test]
+    fn radicle_url_with_peer_namespace() {
+        let i = detect(&format!("rad://{REPO_ID}/{NAMESPACE_ID}")).unwrap();
+        assert_eq!(i.kind, ForgeKind::Radicle);
+        assert_eq!(i.owner, "radicle");
+        assert_eq!(i.name, REPO_ID);
+    }
+
+    #[test]
+    fn radicle_shorthand() {
+        let i = detect(&format!("rad:{REPO_ID}")).unwrap();
+        assert_eq!(i.kind, ForgeKind::Radicle);
+        assert_eq!(i.owner, "radicle");
+        assert_eq!(i.name, REPO_ID);
+    }
+
+    #[test]
+    fn canonical_origin_radicle_and_other_urls() {
+        assert_eq!(
+            canonical_origin(&format!("rad://{REPO_ID}/{NAMESPACE_ID}")),
+            format!("rad://{REPO_ID}")
+        );
+        assert_eq!(
+            canonical_origin(&format!(" rad:{REPO_ID} ")),
+            format!("rad://{REPO_ID}")
+        );
+        assert_eq!(
+            canonical_origin(" https://github.com/BurntSushi/ripgrep.git "),
+            "https://github.com/BurntSushi/ripgrep.git"
+        );
+        assert_eq!(canonical_origin(" /tmp/fixture/remote "), "/tmp/fixture/remote");
+    }
+
+    #[test]
+    fn invalid_radicle_rid_fails() {
+        assert!(detect("rad://not-a-rid").is_err());
+        assert!(detect("rad:not-a-rid").is_err());
+    }
+
+    #[test]
+    fn invalid_radicle_namespace_fails() {
+        assert!(detect(&format!("rad://{REPO_ID}/not-a-namespace")).is_err());
     }
 }
