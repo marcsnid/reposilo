@@ -48,6 +48,8 @@ pub fn status(cfg: &Config) -> Option<RadicleStatus> {
     })
 }
 
+// `Profile::load()` reads only ambient `RAD_HOME`/`HOME`, so build the profile
+// from `cfg.radicle.resolved_home()` to honor `[radicle] home`.
 fn open_profile(cfg: &Config) -> Result<radicle::Profile> {
     let home_path = cfg.radicle.resolved_home();
     let home = radicle::profile::Home::load(&home_path).with_context(|| {
@@ -101,6 +103,8 @@ fn stored_repository(
     }
 }
 
+// Fetch one replica through the running node into local storage; offline
+// refreshes fall back to that local copy.
 fn fetch_from_node(
     profile: &radicle::Profile,
     node: &mut radicle::Node,

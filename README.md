@@ -12,6 +12,8 @@ goes away.
 
 - Keeps any git repo as a zip (or tar.zst) snapshot plus release tags, on a
   schedule you set, with per-repo retention.
+- Archive Radicle repositories (`rad://<rid>` or `rad:<rid>`) using the local
+  Radicle profile/node.
 - Edit one repo or a multi-selection from the same dialog: schedule, retention,
   tags, branches, and card color. Set the schedule to `0` for archive-only repos
   that are never checked automatically (manual refresh still works).
@@ -72,6 +74,9 @@ cargo build --release
 
 The only runtime dependency is `git`.
 
+Radicle origins also need the Radicle toolchain (`rad`, `radicle-node`) and an
+authenticated profile (`rad auth`). Syncing needs a running node.
+
 ## Usage
 
 ```sh
@@ -81,6 +86,7 @@ reposilo user add yourname --password <pw>   # optional: enable login
 
 # add + manage repos
 reposilo add https://github.com/BurntSushi/ripgrep.git --tag cli --tag rust
+reposilo add rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5 # add a Radicle repository
 reposilo list --tag cli --tag rust
 reposilo refresh all                         # pull new snapshots/releases
 reposilo reindex --catalog                    # stats + catalog.json
@@ -126,7 +132,8 @@ reposilo autotag                             # apply (merges, never removes)
 The config file lives at `~/.config/reposilo/config.toml` (or `--config`).
 Every key, with its default and a short comment, is listed in
 [`docker/config.example.toml`](docker/config.example.toml). The Settings page
-in the web UI covers most of the common options at runtime.
+in the web UI covers most of the common options at runtime. `[radicle] home` and
+`socket` set the local profile and node socket.
 
 ### Stats and monitoring
 

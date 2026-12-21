@@ -46,7 +46,7 @@ pub struct RepoManifest {
     /// Origin URL; None for unidentified imports (no known remote).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
-    /// "github" | "gitlab" | "forgejo" | "generic"
+    /// "github" | "gitlab" | "forgejo" | "radicle" | "generic"
     pub forge: String,
     pub name: String,
     /// Optional presentation-only nickname. Never changes the repo path, URL,
