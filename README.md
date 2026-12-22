@@ -12,8 +12,8 @@ goes away.
 
 - Keeps any git repo as a zip (or tar.zst) snapshot plus release tags, on a
   schedule you set, with per-repo retention.
-- Archive Radicle repositories (`rad://<rid>` or `rad:<rid>`) using the local
-  Radicle profile/node.
+- Archive Radicle repositories (`rad://<rid>`, `rad:<rid>`, or radicle.network
+  gateway links) from a public seed over git.
 - Edit one repo or a multi-selection from the same dialog: schedule, retention,
   tags, branches, and card color. Set the schedule to `0` for archive-only repos
   that are never checked automatically (manual refresh still works).
@@ -72,10 +72,8 @@ Grab a prebuilt binary from the
 cargo build --release
 ```
 
-The only runtime dependency is `git`.
-
-Radicle origins also need the Radicle toolchain (`rad`, `radicle-node`) and an
-authenticated profile (`rad auth`). Syncing needs a running node.
+The only runtime dependency is `git`. Radicle support needs no extra runtime
+dependencies and archives public repositories only.
 
 ## Usage
 
@@ -132,8 +130,8 @@ reposilo autotag                             # apply (merges, never removes)
 The config file lives at `~/.config/reposilo/config.toml` (or `--config`).
 Every key, with its default and a short comment, is listed in
 [`docker/config.example.toml`](docker/config.example.toml). The Settings page
-in the web UI covers most of the common options at runtime. `[radicle] home` and
-`socket` set the local profile and node socket.
+in the web UI covers most of the common options at runtime. `[radicle] seed`
+sets the public seed base URL and defaults to `https://iris.radicle.network`.
 
 ### Stats and monitoring
 

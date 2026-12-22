@@ -800,45 +800,6 @@ async fn index_labels_radicle_repositories() -> Result<()> {
 }
 
 #[tokio::test]
-async fn settings_shows_radicle_identity() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path().join("archive");
-    let cfg = test_cfg(&root);
-    let (base, _st) = spawn_server(cfg.clone()).await;
-
-    let html = reqwest::get(format!("{base}/settings")).await?.text().await?;
-    assert!(
-        html.contains(
-            r#"<div class="settings-row"><label>Radicle identity</label><input type="text" value="not configured" disabled></div>"#
-        ),
-        "default settings should show an unconfigured Radicle identity: {html}"
-    );
-
-    let home_path = tmp.path().join("radicle");
-    let home = radicle::profile::Home::new(&home_path).unwrap();
-    let profile = radicle::Profile::init(
-        home,
-        radicle::node::Alias::new("tester"),
-        None,
-        radicle::crypto::Seed::new([7u8; 32]),
-    )
-    .unwrap();
-    let signer = profile.signer().unwrap();
-    radicle::test::fixtures::project(tmp.path().join("work"), &profile.storage, &signer).unwrap();
-
-    let mut cfg = cfg;
-    cfg.radicle.home = Some(home_path.to_string_lossy().into_owned());
-    cfg.radicle.socket = Some(tmp.path().join("no-node.sock").to_string_lossy().into_owned());
-    let (base, _st) = spawn_server(cfg).await;
-    let html = reqwest::get(format!("{base}/settings")).await?.text().await?;
-    assert!(
-        html.contains("value=\"tester (did:key:"),
-        "settings should show the local Radicle alias and DID: {html}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn settings_platform_filters_roundtrip() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let (base, st) = spawn_server(test_cfg(&tmp.path().join("archive"))).await;

@@ -32,8 +32,11 @@ const ID: &[&str] = &["-c", "user.email=test@example.com", "-c", "user.name=Test
 /// Nesting under `remotes/` gives a stable owner segment ("remotes") in the
 /// archive tree regardless of where the tempdir lives.
 fn make_remote(parent: &Path, name: &str) -> PathBuf {
-    let remotes = parent.join("remotes");
-    fs::create_dir_all(&remotes).unwrap();
+    make_remote_in(parent, &parent.join("remotes"), name)
+}
+
+fn make_remote_in(parent: &Path, remotes: &Path, name: &str) -> PathBuf {
+    fs::create_dir_all(remotes).unwrap();
     let remote = remotes.join(format!("{name}.git"));
     git_ok(&["init", "--bare", "-b", "master", remote.to_str().unwrap()], None);
 
@@ -641,42 +644,29 @@ async fn add_archives_a_release_prefixed_tag() -> Result<()> {
 }
 
 #[tokio::test]
-async fn radicle_add_and_refresh_use_local_storage_offline() -> Result<()> {
+async fn radicle_add_and_refresh_use_public_seed() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let archive = tmp.path().join("archive");
     fs::create_dir_all(&archive)?;
 
-    let home_path = tmp.path().join("radicle");
-    let home = radicle::profile::Home::new(&home_path).unwrap();
-    let profile = radicle::Profile::init(
-        home,
-        radicle::node::Alias::new("tester"),
-        None,
-        radicle::crypto::Seed::new([7u8; 32]),
-    )
-    .unwrap();
-    let signer = profile.signer().unwrap();
-    let (rid, _, _, _) = radicle::test::fixtures::project(
-        tmp.path().join("work"),
-        &profile.storage,
-        &signer,
-    )
-    .unwrap();
-    let rid = rid.canonical();
-    let origin = format!("rad://{rid}");
+    let rid = "z123456789abcdefghijkmnopqrstuvwxyz";
+    let seed_dir = tmp.path().join("seed");
+    let _remote = make_remote_in(tmp.path(), &seed_dir, rid);
+    let origin = format!("rad:{rid}");
+    let canonical = format!("rad://{rid}");
 
     let mut cfg = test_cfg(&archive);
-    cfg.radicle.home = Some(home_path.to_string_lossy().into_owned());
-    cfg.radicle.socket = Some(tmp.path().join("no-node.sock").to_string_lossy().into_owned());
+    cfg.radicle.seed = Some(file_url(&seed_dir));
     let archiver = Archiver::new(cfg);
     let repo_dir = archiver.add_repo(&origin, &[], None).await?;
 
     assert_eq!(repo_dir, archive.join(format!("radicle-{rid}")));
     let manifest = read_json::<reposilo::types::RepoManifest>(&repo_dir.join("repo.json"))?;
     assert_eq!(manifest.forge, "radicle");
-    assert_eq!(manifest.origin.as_deref(), Some(origin.as_str()));
-    assert_eq!(manifest.name, "acme");
+    assert_eq!(manifest.origin.as_deref(), Some(canonical.as_str()));
+    assert_eq!(manifest.name, rid);
     assert_eq!(manifest.default_branch, "master");
+    assert_eq!(manifest.description.as_deref(), Some("hello"));
 
     let branch_dir = repo_dir.join("branch").join("master");
     let zips: Vec<_> = fs::read_dir(&branch_dir)?
@@ -686,7 +676,7 @@ async fn radicle_add_and_refresh_use_local_storage_offline() -> Result<()> {
         .collect();
     assert_eq!(zips.len(), 1);
     let sidecar = read_json::<reposilo::types::SnapshotSidecar>(&zips[0].with_extension("json"))?;
-    assert_eq!(sidecar.origin, origin);
+    assert_eq!(sidecar.origin, canonical);
 
     let summary = archiver.refresh_repo(&repo_dir).await?;
     assert!(!summary.new_branch_snapshot);

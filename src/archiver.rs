@@ -321,6 +321,42 @@ async fn git(timeout_secs: u64, args: &[&str], cwd: Option<&Path>) -> Result<Str
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RadicleProjectMetadata {
+    name: Option<String>,
+    description: Option<String>,
+    default_branch: Option<String>,
+}
+
+fn parse_radicle_project_metadata(json: &str) -> Option<RadicleProjectMetadata> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let project = value.get("payload")?.get("xyz.radicle.project")?;
+    let field = |key: &str| -> Option<String> {
+        project
+            .get(key)?
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+    };
+    let metadata = RadicleProjectMetadata {
+        name: field("name"),
+        description: field("description"),
+        default_branch: field("defaultBranch"),
+    };
+    (metadata.name.is_some() || metadata.description.is_some() || metadata.default_branch.is_some())
+        .then_some(metadata)
+}
+
+fn parse_radicle_identity_blob(json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    value
+        .get("blob")?
+        .as_str()
+        .map(str::trim)
+        .filter(|blob| !blob.is_empty())
+        .map(str::to_string)
+}
+
 pub(crate) fn sha256_file(path: &Path) -> Result<(u64, String)> {
     let mut f = fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -429,23 +465,47 @@ impl Archiver {
         Self { cfg, governor, http_cache }
     }
 
-    async fn resolve_source(
-        &self,
-        origin: &str,
-        sync: bool,
-    ) -> Result<(String, Option<crate::radicle::RadicleProject>)> {
-        if crate::forge::detect(origin)?.kind != crate::forge::ForgeKind::Radicle {
-            return Ok((origin.to_string(), None));
-        }
-        let cfg = self.cfg.clone();
-        let origin = origin.to_string();
-        let project = tokio::task::spawn_blocking(move || {
-            crate::radicle::prepare(&cfg, &origin, sync)
-        })
+    async fn resolve_source(&self, origin: &str) -> Result<String> {
+        forge::radicle_clone_url(origin, &self.cfg.radicle.resolved_seed())
+    }
+
+    async fn read_radicle_project_metadata(&self, git_dir: &Path) -> Option<RadicleProjectMetadata> {
+        let _ = git(
+            self.cfg.git.timeout_secs,
+            &["fetch", "--depth", "1", "origin", "refs/rad/id:refs/rad/id"],
+            Some(git_dir),
+        )
+        .await;
+
+        if let Some(metadata) = git(
+            self.cfg.git.timeout_secs,
+            &["show", "refs/rad/id:radicle.json"],
+            Some(git_dir),
+        )
         .await
-        .context("Radicle preparation task failed")??;
-        let git_source = format!("file://{}", project.remote_path.display());
-        Ok((git_source, Some(project)))
+        .ok()
+        .and_then(|json| parse_radicle_project_metadata(&json))
+        {
+            return Some(metadata);
+        }
+
+        // Some identity refs store the document as a blob referenced by `0`.
+        let entry = git(
+            self.cfg.git.timeout_secs,
+            &["show", "refs/rad/id:0"],
+            Some(git_dir),
+        )
+        .await
+        .ok()?;
+        let blob = parse_radicle_identity_blob(&entry)?;
+        let document = git(
+            self.cfg.git.timeout_secs,
+            &["cat-file", "-p", &blob],
+            Some(git_dir),
+        )
+        .await
+        .ok()?;
+        parse_radicle_project_metadata(&document)
     }
 
     /// Add a repo at the archive root. Convenience wrapper around
@@ -554,11 +614,9 @@ impl Archiver {
             .with_context(|| format!("cannot create {}", repo_dir.display()))?;
         let manifest_path = repo_dir.join("repo.json");
         let origin = forge::canonical_origin(url);
-        let (git_source, radicle_project) = self.resolve_source(&origin, true).await?;
-        let repo_name = radicle_project
-            .as_ref()
-            .map(|project| project.name.clone())
-            .unwrap_or_else(|| info.name.clone());
+        // Resolve before canonicalization so a gateway's embedded seed is honored.
+        let git_source = self.resolve_source(url).await?;
+        let mut repo_name = info.name.clone();
 
         // The git store is ephemeral for shallow mode (depth > 0): clone to a
         // temp dir, take the zips + metadata, drop the temp. Only full-mirror
@@ -574,18 +632,40 @@ impl Archiver {
         };
         let git_dir = temp.as_ref().map(|t| t.path()).unwrap_or(&shallow);
 
-        let branch = git(self.cfg.git.timeout_secs, &["symbolic-ref", "--short", "HEAD"], Some(git_dir))
-            .await
-            .context("could not detect default branch")?;
+        let radicle_metadata = if info.kind == forge::ForgeKind::Radicle {
+            self.read_radicle_project_metadata(git_dir).await
+        } else {
+            None
+        };
+        if let Some(name) = radicle_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.name.as_deref())
+            .filter(|name| !name.is_empty())
+        {
+            repo_name = name.to_string();
+        }
+        // Keep HEAD detection authoritative; identity metadata is only a fallback.
+        let branch = match git(
+            self.cfg.git.timeout_secs,
+            &["symbolic-ref", "--short", "HEAD"],
+            Some(git_dir),
+        )
+        .await
+        {
+            Ok(branch) => branch,
+            Err(err) => radicle_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.default_branch.as_deref())
+                .filter(|branch| !branch.is_empty())
+                .map(str::to_string)
+                .ok_or(err)
+                .context("could not detect default branch")?,
+        };
 
         // best-effort: derive a description from the README's first paragraph
         let mut description = crate::files::readme_description(git_dir, &branch).await;
         if description.is_none() {
-            if let Some(project) = radicle_project.as_ref() {
-                if !project.description.is_empty() {
-                    description = Some(project.description.clone());
-                }
-            }
+            description = radicle_metadata.and_then(|metadata| metadata.description);
         }
         // primary language from the tree (byte-weighted extensions)
         let language = crate::files::ls_tree(git_dir, &branch)
@@ -1198,9 +1278,9 @@ impl Archiver {
 
         // Probe the remote first (cheap). If it's gone entirely, record that
         // state on the manifest and keep the local archive untouched.
-        let resolved = self.resolve_source(&origin, true).await;
+        let resolved = self.resolve_source(&origin).await;
         let (git_source, head_out) = match resolved {
-            Ok((git_source, _)) => {
+            Ok(git_source) => {
                 self.pace_remote(&git_source).await?;
                 let head_out = git(
                     self.cfg.git.timeout_secs,
@@ -1612,6 +1692,37 @@ fn archived_latest_release(repo_dir: &Path) -> Option<semver::Version> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radicle_project_metadata_parses_payload_fields() {
+        let metadata = parse_radicle_project_metadata(
+            r#"{"delegates":[],"payload":{"xyz.radicle.project":{"defaultBranch":"main","description":"A project","name":"demo"}},"threshold":1}"#,
+        )
+        .unwrap();
+        assert_eq!(metadata.name.as_deref(), Some("demo"));
+        assert_eq!(metadata.description.as_deref(), Some("A project"));
+        assert_eq!(metadata.default_branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn radicle_identity_entry_parses_blob_oid() {
+        let blob = parse_radicle_identity_blob(r#"{"delegates":[],"blob":"abc123","threshold":1}"#).unwrap();
+        assert_eq!(blob, "abc123");
+        assert!(parse_radicle_identity_blob(r#"{"delegates":[]}"#).is_none());
+    }
+
+    #[test]
+    fn radicle_project_metadata_allows_missing_fields() {
+        let metadata = parse_radicle_project_metadata(
+            r#"{"payload":{"xyz.radicle.project":{"name":"demo"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(metadata.name.as_deref(), Some("demo"));
+        assert_eq!(metadata.description, None);
+        assert_eq!(metadata.default_branch, None);
+        assert!(parse_radicle_project_metadata(r#"{"payload":{}}"#).is_none());
+        assert!(parse_radicle_project_metadata("not json").is_none());
+    }
 
     #[test]
     fn git_host_only_paces_http_remotes() {

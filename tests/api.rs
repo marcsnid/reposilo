@@ -31,8 +31,11 @@ fn git_ok(args: &[&str], cwd: Option<&Path>) {
 const ID: &[&str] = &["-c", "user.email=test@example.com", "-c", "user.name=Test"];
 
 fn make_remote(parent: &Path, name: &str) -> (PathBuf, PathBuf) {
-    let remotes = parent.join("remotes");
-    fs::create_dir_all(&remotes).unwrap();
+    make_remote_in(parent, &parent.join("remotes"), name)
+}
+
+fn make_remote_in(parent: &Path, remotes: &Path, name: &str) -> (PathBuf, PathBuf) {
+    fs::create_dir_all(remotes).unwrap();
     let remote = remotes.join(format!("{name}.git"));
     git_ok(&["init", "--bare", "-b", "master", remote.to_str().unwrap()], None);
     let work = parent.join(format!("work-{name}"));
@@ -447,34 +450,19 @@ async fn api_add_can_start_archive_only() -> Result<()> {
 }
 
 #[tokio::test]
-async fn radicle_api_add_and_refresh_use_local_storage_offline() -> Result<()> {
+async fn radicle_api_add_and_refresh_use_public_seed() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let archive = tmp.path().join("archive");
     fs::create_dir_all(&archive)?;
 
-    let home_path = tmp.path().join("radicle");
-    let home = radicle::profile::Home::new(&home_path).unwrap();
-    let profile = radicle::Profile::init(
-        home,
-        radicle::node::Alias::new("tester"),
-        None,
-        radicle::crypto::Seed::new([7u8; 32]),
-    )
-    .unwrap();
-    let signer = profile.signer().unwrap();
-    let (rid, _, _, _) = radicle::test::fixtures::project(
-        tmp.path().join("work"),
-        &profile.storage,
-        &signer,
-    )
-    .unwrap();
-    let rid = rid.canonical();
+    let rid = "z123456789abcdefghijkmnopqrstuvwxyz";
+    let seed_dir = tmp.path().join("seed");
+    let (_remote, _work) = make_remote_in(tmp.path(), &seed_dir, rid);
     let origin = format!("rad://{rid}");
     let repo_path = format!("radicle-{rid}");
 
     let mut cfg = test_cfg(&archive);
-    cfg.radicle.home = Some(home_path.to_string_lossy().into_owned());
-    cfg.radicle.socket = Some(tmp.path().join("no-node.sock").to_string_lossy().into_owned());
+    cfg.radicle.seed = Some(file_url(&seed_dir));
     let (base, _st) = spawn_server(cfg).await;
     let client = reqwest::Client::new();
 
@@ -495,7 +483,7 @@ async fn radicle_api_add_and_refresh_use_local_storage_offline() -> Result<()> {
     assert_eq!(repo["path"], repo_path);
     assert_eq!(repo["forge"], "radicle");
     assert_eq!(repo["origin"].as_str(), Some(origin.as_str()));
-    assert_eq!(repo["name"], "acme");
+    assert_eq!(repo["name"], rid);
     assert_eq!(repo["default_branch"], "master");
     assert_eq!(repo["branch_snapshot_count"], 1);
 

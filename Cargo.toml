@@ -24,8 +24,6 @@ time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
-radicle = "0.25"
-indexmap = "=2.14.0" # radicle 0.25.1 does not compile with indexmap 2.15
 opentelemetry = "0.33"
 opentelemetry_sdk = { version = "0.33", features = ["logs", "metrics", "trace"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["logs", "metrics", "trace", "http-proto", "reqwest-blocking-client", "tls-ring", "tls-webpki-roots"] }
@@ -44,4 +42,3 @@ tempfile = "3"
 
 [dev-dependencies]
 tempfile = "3"
-radicle = { version = "0.25", features = ["test"] }

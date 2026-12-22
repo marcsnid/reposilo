@@ -116,11 +116,9 @@ fetch_avatars = true
 # token = "env:FORGEJO_TOKEN"
 
 [radicle]
-# Uses the local Radicle profile/identity and node; no token is required.
-# Radicle home directory (profile, keys, storage). Unset uses $RAD_HOME, then ~/.radicle.
-# home = "/home/user/.radicle"
-# Node control socket. Unset uses <home>/node/control.sock.
-# socket = "/home/user/.radicle/node/control.sock"
+# Public seed base URL for Radicle git clones. No token is required.
+# Defaults to https://iris.radicle.network.
+# seed = "https://iris.radicle.network"
 
 [icons]
 # Download the repo owner's avatar (GitHub, GitLab, Forgejo) as the repo icon.

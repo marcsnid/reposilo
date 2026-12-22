@@ -269,46 +269,19 @@ impl ForgeTokenCfg {
     }
 }
 
-/// Local Radicle profile and node connection.
+/// Public Radicle seed configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RadicleCfg {
-    /// Path to the Radicle home directory (profile, keys, storage).
-    /// Defaults to $RAD_HOME, then ~/.radicle.
-    pub home: Option<String>,
-    /// Path to the Radicle node control socket.
-    /// Defaults to <home>/node/control.sock.
-    pub socket: Option<String>,
+    /// Base URL of the public seed used for git clones.
+    pub seed: Option<String>,
 }
 
 impl RadicleCfg {
-    pub fn resolved_home(&self) -> PathBuf {
-        if let Some(home) = &self.home {
-            return PathBuf::from(home);
-        }
-        if let Ok(home) = std::env::var("RAD_HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home);
-            }
-        }
-        match std::env::var("HOME") {
-            Ok(home) => PathBuf::from(home).join(".radicle"),
-            Err(_) => PathBuf::from(".radicle"),
-        }
-    }
-
-    pub fn resolved_socket(&self) -> PathBuf {
-        if let Some(socket) = &self.socket {
-            return PathBuf::from(socket);
-        }
-        if self.home.is_none() {
-            if let Ok(socket) = std::env::var("RAD_SOCKET") {
-                if !socket.is_empty() {
-                    return PathBuf::from(socket);
-                }
-            }
-        }
-        self.resolved_home().join("node").join("control.sock")
+    pub fn resolved_seed(&self) -> String {
+        self.seed
+            .clone()
+            .unwrap_or_else(|| "https://iris.radicle.network".to_string())
     }
 }
 
@@ -603,39 +576,14 @@ mod tests {
     }
 
     #[test]
-    fn radicle_defaults_parse_without_section() {
+    fn radicle_seed_defaults_and_parses() {
         let cfg: Config = toml::from_str("").unwrap();
-        assert!(cfg.radicle.home.is_none());
-        assert!(cfg.radicle.socket.is_none());
-    }
+        assert!(cfg.radicle.seed.is_none());
+        assert_eq!(cfg.radicle.resolved_seed(), "https://iris.radicle.network");
 
-    #[test]
-    fn radicle_home_and_socket_parse() {
-        let cfg: Config = toml::from_str(
-            "[radicle]\nhome = \"/tmp/radicle-home\"\nsocket = \"/tmp/radicle.sock\"\n",
-        )
-        .unwrap();
-        assert_eq!(cfg.radicle.home.as_deref(), Some("/tmp/radicle-home"));
-        assert_eq!(cfg.radicle.socket.as_deref(), Some("/tmp/radicle.sock"));
-    }
-
-    #[test]
-    fn radicle_explicit_home_resolves_default_socket() {
-        let cfg = RadicleCfg { home: Some("/tmp/radicle-home".into()), socket: None };
-        assert_eq!(cfg.resolved_home(), PathBuf::from("/tmp/radicle-home"));
-        assert_eq!(
-            cfg.resolved_socket(),
-            PathBuf::from("/tmp/radicle-home/node/control.sock")
-        );
-    }
-
-    #[test]
-    fn radicle_explicit_socket_wins() {
-        let cfg = RadicleCfg {
-            home: Some("/tmp/radicle-home".into()),
-            socket: Some("/tmp/explicit-radicle.sock".into()),
-        };
-        assert_eq!(cfg.resolved_socket(), PathBuf::from("/tmp/explicit-radicle.sock"));
+        let cfg: Config = toml::from_str("[radicle]\nseed = \"seed.example.com\"\n").unwrap();
+        assert_eq!(cfg.radicle.seed.as_deref(), Some("seed.example.com"));
+        assert_eq!(cfg.radicle.resolved_seed(), "seed.example.com");
     }
 
     #[test]
