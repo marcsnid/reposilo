@@ -116,9 +116,9 @@ fetch_avatars = true
 # token = "env:FORGEJO_TOKEN"
 
 [radicle]
-# Public seed base URL for Radicle git clones. No token is required.
-# Defaults to https://iris.radicle.network.
-# seed = "https://iris.radicle.network"
+# Optional public seed base URL for Radicle git clones. No token is required.
+# Gateway links carry their node host; bare RIDs need this setting.
+# seed = "oak.radicle.garden"
 
 [icons]
 # Download the repo owner's avatar (GitHub, GitLab, Forgejo) as the repo icon.

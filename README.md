@@ -131,7 +131,13 @@ The config file lives at `~/.config/reposilo/config.toml` (or `--config`).
 Every key, with its default and a short comment, is listed in
 [`docker/config.example.toml`](docker/config.example.toml). The Settings page
 in the web UI covers most of the common options at runtime. `[radicle] seed`
-sets the public seed base URL and defaults to `https://iris.radicle.network`.
+is optional and has no default. Gateway links carry the node host and work
+without it; bare `rad:<rid>` and `rad://<rid>` inputs require `[radicle] seed`.
+For example, the config file can contain this commented setting:
+
+```toml
+# seed = "oak.radicle.garden"
+```
 
 ### Stats and monitoring
 

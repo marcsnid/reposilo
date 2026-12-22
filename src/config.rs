@@ -277,14 +277,6 @@ pub struct RadicleCfg {
     pub seed: Option<String>,
 }
 
-impl RadicleCfg {
-    pub fn resolved_seed(&self) -> String {
-        self.seed
-            .clone()
-            .unwrap_or_else(|| "https://iris.radicle.network".to_string())
-    }
-}
-
 /// Outbound request pacing shared by every forge path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -576,14 +568,15 @@ mod tests {
     }
 
     #[test]
-    fn radicle_seed_defaults_and_parses() {
+    fn radicle_seed_is_optional_and_parses() {
         let cfg: Config = toml::from_str("").unwrap();
         assert!(cfg.radicle.seed.is_none());
-        assert_eq!(cfg.radicle.resolved_seed(), "https://iris.radicle.network");
+
+        let cfg: Config = toml::from_str("[radicle]\n").unwrap();
+        assert!(cfg.radicle.seed.is_none());
 
         let cfg: Config = toml::from_str("[radicle]\nseed = \"seed.example.com\"\n").unwrap();
         assert_eq!(cfg.radicle.seed.as_deref(), Some("seed.example.com"));
-        assert_eq!(cfg.radicle.resolved_seed(), "seed.example.com");
     }
 
     #[test]
@@ -592,6 +585,7 @@ mod tests {
         let cfg: Config = toml::from_str(s).expect("docker/config.example.toml must parse");
         assert_eq!(cfg.notifications.keep_days, 14);
         assert!(cfg.ui.color);
+        assert!(cfg.radicle.seed.is_none());
     }
 
     #[test]

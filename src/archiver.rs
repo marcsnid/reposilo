@@ -466,7 +466,7 @@ impl Archiver {
     }
 
     async fn resolve_source(&self, origin: &str) -> Result<String> {
-        forge::radicle_clone_url(origin, &self.cfg.radicle.resolved_seed())
+        forge::radicle_clone_url(origin, self.cfg.radicle.seed.as_deref())
     }
 
     async fn read_radicle_project_metadata(&self, git_dir: &Path) -> Option<RadicleProjectMetadata> {
@@ -515,8 +515,8 @@ impl Archiver {
         self.add_repo_in_folder(url, tags, notes, None, true).await
     }
 
-    /// Add a repo, optionally under a category folder. The archive path
-    /// (`folder/owner-repo`) is fixed before any snapshot is written, so the
+    /// Add a repo, optionally under a category folder. The final archive path
+    /// (`folder/owner-repo`) is settled before any snapshot is written, so the
     /// sidecars record the fully scoped location from the start instead of
     /// being moved after the fact.
     ///
@@ -534,10 +534,18 @@ impl Archiver {
         auto_update: bool,
     ) -> Result<PathBuf> {
         let info = forge::detect(url)?;
+        let radicle_node_host = if info.kind == forge::ForgeKind::Radicle {
+            forge::radicle_node_host(url, self.cfg.radicle.seed.as_deref())?
+        } else {
+            None
+        };
         let root = Path::new(&self.cfg.archive.root);
         // flat "owner-repo" leaf: fork collisions (same name, different
         // owners) live side by side instead of under owner folders
-        let owner = sanitize(&info.owner);
+        let owner = radicle_node_host
+            .as_deref()
+            .map(sanitize)
+            .unwrap_or_else(|| sanitize(&info.owner));
         let name = sanitize(&info.name);
         let slug = format!("{owner}-{name}");
         let folder = folder
@@ -551,11 +559,12 @@ impl Archiver {
             // is later moved out or deleted.
             ensure_folder_manifests(root, f)?;
         }
-        let rel = match folder {
+        let mut rel = match folder {
             Some(f) => format!("{f}/{slug}"),
             None => slug.clone(),
         };
-        let repo_dir = root.join(&rel);
+        let mut repo_dir = root.join(&rel);
+        let initial_repo_dir = repo_dir.clone();
         if repo_dir.join("repo.json").exists() {
             bail!("already archived: {} (use `refresh`)", repo_dir.display());
         }
@@ -576,8 +585,10 @@ impl Archiver {
             .add_repo_inner(
                 url,
                 &info,
-                &repo_dir,
-                &rel,
+                &owner,
+                root,
+                &mut repo_dir,
+                &mut rel,
                 AddOptions {
                     tags,
                     notes,
@@ -591,6 +602,10 @@ impl Archiver {
                 if !pre_existing {
                     // never leave a half-written repo that blocks a clean retry
                     let _ = fs::remove_dir_all(&repo_dir);
+                } else if repo_dir != initial_repo_dir && !initial_repo_dir.exists() {
+                    // A pre-existing orphan may have been renamed before a later
+                    // failure; put it back rather than deleting user data.
+                    let _ = fs::rename(&repo_dir, &initial_repo_dir);
                 }
                 Err(e)
             }
@@ -601,8 +616,10 @@ impl Archiver {
         &self,
         url: &str,
         info: &forge::ForgeInfo,
-        repo_dir: &Path,
-        rel: &str,
+        slug_owner: &str,
+        root: &Path,
+        repo_dir: &mut PathBuf,
+        rel: &mut String,
         opts: AddOptions<'_>,
     ) -> Result<()> {
         let AddOptions {
@@ -610,18 +627,21 @@ impl Archiver {
             notes,
             auto_update,
         } = opts;
-        fs::create_dir_all(repo_dir)
+        fs::create_dir_all(repo_dir.as_path())
             .with_context(|| format!("cannot create {}", repo_dir.display()))?;
-        let manifest_path = repo_dir.join("repo.json");
-        let origin = forge::canonical_origin(url);
-        // Resolve before canonicalization so a gateway's embedded seed is honored.
+        let origin = if info.kind == forge::ForgeKind::Radicle {
+            forge::radicle_web_url(url, self.cfg.radicle.seed.as_deref())?
+        } else {
+            forge::canonical_origin(url)
+        };
+        // Resolve from the original input so a gateway's embedded seed is honored.
         let git_source = self.resolve_source(url).await?;
         let mut repo_name = info.name.clone();
 
         // The git store is ephemeral for shallow mode (depth > 0): clone to a
         // temp dir, take the zips + metadata, drop the temp. Only full-mirror
         // mode (depth = 0) keeps the git store on disk.
-        let shallow = repo_dir.join("shallow.git");
+        let mut shallow = repo_dir.join("shallow.git");
         let temp = if self.cfg.git.depth == 0 {
             self.clone_shallow(&git_source, &shallow).await?;
             None
@@ -630,12 +650,14 @@ impl Archiver {
             self.clone_shallow(&git_source, t.path()).await?;
             Some(t)
         };
-        let git_dir = temp.as_ref().map(|t| t.path()).unwrap_or(&shallow);
 
-        let radicle_metadata = if info.kind == forge::ForgeKind::Radicle {
-            self.read_radicle_project_metadata(git_dir).await
-        } else {
-            None
+        let radicle_metadata = {
+            let git_dir = temp.as_ref().map(|t| t.path()).unwrap_or(&shallow);
+            if info.kind == forge::ForgeKind::Radicle {
+                self.read_radicle_project_metadata(git_dir).await
+            } else {
+                None
+            }
         };
         if let Some(name) = radicle_metadata
             .as_ref()
@@ -643,7 +665,28 @@ impl Archiver {
             .filter(|name| !name.is_empty())
         {
             repo_name = name.to_string();
+            let project_slug = format!("{slug_owner}-{}", sanitize(name));
+            let project_dir = repo_dir.parent().unwrap_or(root).join(&project_slug);
+            if project_dir.as_path() != repo_dir.as_path()
+                && !project_dir.exists()
+                && crate::index::find_repo_by_slug(root, &project_slug).is_none()
+            {
+                let project_rel = match rel.rsplit_once('/') {
+                    Some((folder, _)) => format!("{folder}/{project_slug}"),
+                    None => project_slug.clone(),
+                };
+                fs::rename(repo_dir.as_path(), &project_dir).with_context(|| {
+                    format!("cannot move {} to {}", repo_dir.display(), project_dir.display())
+                })?;
+                *repo_dir = project_dir;
+                *rel = project_rel;
+                if temp.is_none() {
+                    shallow = repo_dir.join("shallow.git");
+                }
+            }
         }
+        let git_dir = temp.as_ref().map(|t| t.path()).unwrap_or(&shallow);
+        let manifest_path = repo_dir.join("repo.json");
         // Keep HEAD detection authoritative; identity metadata is only a fallback.
         let branch = match git(
             self.cfg.git.timeout_secs,
@@ -1264,7 +1307,12 @@ impl Archiver {
             summary.remote_unavailable = true;
             return Ok(summary);
         }
-        let origin = forge::canonical_origin(&origin);
+        // Keep a stored gateway URL intact so refresh uses its embedded seed.
+        let origin = if origin.starts_with("https://radicle.network/") {
+            origin
+        } else {
+            forge::canonical_origin(&origin)
+        };
         if automatic && manifest.schedule.interval_days == 0 {
             tracing::debug!(repo = %rel, "automatic updates disabled; skipping scheduled refresh");
             return Ok(summary);

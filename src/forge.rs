@@ -36,6 +36,12 @@ struct RadicleOrigin {
     seed: Option<String>,
 }
 
+struct ResolvedRadicleOrigin {
+    rid: String,
+    base: String,
+    node_host: Option<String>,
+}
+
 fn validate_radicle_rid(rid: &str) -> Result<()> {
     let valid = rid.len() >= 20
         && rid.starts_with('z')
@@ -167,14 +173,61 @@ fn normalize_radicle_seed(seed: &str) -> Result<String> {
     Ok(base)
 }
 
-/// Resolve a Radicle origin to the public seed's git clone URL.
-pub fn radicle_clone_url(origin: &str, default_seed: &str) -> Result<String> {
+fn resolve_radicle_origin(
+    origin: &str,
+    configured_seed: Option<&str>,
+) -> Result<Option<ResolvedRadicleOrigin>> {
     let Some(parsed) = parse_radicle_origin(origin)? else {
+        return Ok(None);
+    };
+    let seed = match parsed.seed.as_deref().or(configured_seed) {
+        Some(seed) => seed,
+        None => bail!(
+            "Radicle origin requires a gateway URL with a node host or [radicle] seed configuration"
+        ),
+    };
+    let base = normalize_radicle_seed(seed)?;
+    let node_host = if base.starts_with("file://") {
+        None
+    } else {
+        let host = base
+            .strip_prefix("http://")
+            .or_else(|| base.strip_prefix("https://"))
+            .and_then(|rest| rest.split('/').next())
+            .filter(|host| !host.is_empty())
+            .context("invalid Radicle seed host")?;
+        Some(host.to_string())
+    };
+    Ok(Some(ResolvedRadicleOrigin { rid: parsed.rid, base, node_host }))
+}
+
+/// Return the node host embedded in a gateway URL or configured HTTP seed.
+/// Local file seeds have no node host and return None.
+pub fn radicle_node_host(origin: &str, configured_seed: Option<&str>) -> Result<Option<String>> {
+    Ok(resolve_radicle_origin(origin, configured_seed)?
+        .and_then(|resolved| resolved.node_host))
+}
+
+/// Resolve a Radicle origin to the public seed's git clone URL.
+pub fn radicle_clone_url(origin: &str, configured_seed: Option<&str>) -> Result<String> {
+    let Some(resolved) = resolve_radicle_origin(origin, configured_seed)? else {
         return Ok(origin.trim().to_string());
     };
-    let seed = parsed.seed.as_deref().unwrap_or(default_seed);
-    let base = normalize_radicle_seed(seed)?;
-    Ok(format!("{base}/{}.git", parsed.rid))
+    Ok(format!("{}/{}.git", resolved.base, resolved.rid))
+}
+
+/// Resolve a Radicle origin to the public web URL used for display and links.
+pub fn radicle_web_url(origin: &str, configured_seed: Option<&str>) -> Result<String> {
+    let Some(resolved) = resolve_radicle_origin(origin, configured_seed)? else {
+        return Ok(origin.trim().to_string());
+    };
+    match resolved.node_host {
+        Some(host) => Ok(format!(
+            "https://radicle.network/nodes/{host}/rad:{}",
+            resolved.rid
+        )),
+        None => Ok(format!("rad://{}", resolved.rid)),
+    }
 }
 
 #[cfg(test)]
@@ -281,17 +334,21 @@ mod tests {
     }
 
     #[test]
-    fn radicle_clone_url_uses_default_seed() {
+    fn radicle_clone_url_uses_configured_seed() {
         assert_eq!(
-            radicle_clone_url(&format!("rad:{RID}"), "seed.example.com/").unwrap(),
+            radicle_clone_url(&format!("rad:{RID}"), Some("seed.example.com/")).unwrap(),
             format!("https://seed.example.com/{RID}.git")
         );
         assert_eq!(
-            radicle_clone_url(&format!("rad://{RID}"), "https://seed.example.com/base/").unwrap(),
+            radicle_clone_url(
+                &format!("rad://{RID}"),
+                Some("https://seed.example.com/base/")
+            )
+            .unwrap(),
             format!("https://seed.example.com/base/{RID}.git")
         );
         assert_eq!(
-            radicle_clone_url(&format!("rad:{RID}"), "file:///tmp/seed/").unwrap(),
+            radicle_clone_url(&format!("rad:{RID}"), Some("file:///tmp/seed/")).unwrap(),
             format!("file:///tmp/seed/{RID}.git")
         );
     }
@@ -300,7 +357,7 @@ mod tests {
     fn radicle_clone_url_prefers_gateway_seed() {
         let origin = format!("https://radicle.network/nodes/embedded.example.com/rad:{RID}");
         assert_eq!(
-            radicle_clone_url(&origin, "file:///tmp/default").unwrap(),
+            radicle_clone_url(&origin, Some("file:///tmp/default")).unwrap(),
             format!("https://embedded.example.com/{RID}.git")
         );
     }
@@ -308,9 +365,89 @@ mod tests {
     #[test]
     fn radicle_clone_url_leaves_other_origins_unchanged() {
         assert_eq!(
-            radicle_clone_url(" https://github.com/o/r.git ", "not a seed").unwrap(),
+            radicle_clone_url(" https://github.com/o/r.git ", Some("not a seed")).unwrap(),
             "https://github.com/o/r.git"
         );
+    }
+
+    #[test]
+    fn radicle_urls_require_a_seed_without_a_default() {
+        for origin in [format!("rad:{RID}"), format!("rad://{RID}")] {
+            let clone_err = radicle_clone_url(&origin, None).unwrap_err();
+            assert!(clone_err.to_string().contains("[radicle] seed"));
+            let web_err = radicle_web_url(&origin, None).unwrap_err();
+            assert!(web_err.to_string().contains("[radicle] seed"));
+            assert!(radicle_node_host(&origin, None).is_err());
+        }
+    }
+
+    #[test]
+    fn radicle_node_host_uses_gateway_or_configured_seed() {
+        let gateway = format!("https://radicle.network/nodes/gateway.example.com/rad:{RID}");
+        assert_eq!(
+            radicle_node_host(&gateway, None).unwrap().as_deref(),
+            Some("gateway.example.com")
+        );
+        assert_eq!(
+            radicle_node_host(&format!("rad:{RID}"), Some("https://seed.example.com/base/"))
+                .unwrap()
+                .as_deref(),
+            Some("seed.example.com")
+        );
+        assert_eq!(
+            radicle_node_host(&format!("rad:{RID}"), Some("file:///tmp/seed/")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn radicle_web_url_uses_configured_seed_host() {
+        assert_eq!(
+            radicle_web_url(&format!("rad:{RID}"), Some("seed.example.com/base/")).unwrap(),
+            format!("https://radicle.network/nodes/seed.example.com/rad:{RID}")
+        );
+        assert_eq!(
+            radicle_web_url(
+                &format!("rad://{RID}"),
+                Some("http://seed.example.com:8080/base/")
+            )
+            .unwrap(),
+            format!("https://radicle.network/nodes/seed.example.com:8080/rad:{RID}")
+        );
+    }
+
+    #[test]
+    fn radicle_web_url_prefers_gateway_seed() {
+        let origin = format!("https://radicle.network/nodes/gateway.example.com/rad:{RID}");
+        assert_eq!(
+            radicle_web_url(&origin, Some("file:///tmp/default")).unwrap(),
+            format!("https://radicle.network/nodes/gateway.example.com/rad:{RID}")
+        );
+    }
+
+    #[test]
+    fn radicle_web_url_file_seed_stays_offline_safe() {
+        assert_eq!(
+            radicle_web_url(&format!("rad:{RID}"), Some("file:///tmp/seed/")).unwrap(),
+            format!("rad://{RID}")
+        );
+    }
+
+    #[test]
+    fn radicle_web_url_leaves_other_origins_unchanged() {
+        assert_eq!(
+            radicle_web_url(" https://github.com/o/r.git ", Some("not a seed")).unwrap(),
+            "https://github.com/o/r.git"
+        );
+    }
+
+    #[test]
+    fn radicle_web_url_rejects_invalid_seeds_and_hosts() {
+        assert!(radicle_web_url(&format!("rad:{RID}"), Some("")).is_err());
+        assert!(radicle_web_url(&format!("rad:{RID}"), Some("https://")).is_err());
+        assert!(radicle_web_url(&format!("rad:{RID}"), Some("https:///missing-host")).is_err());
+        assert!(radicle_web_url(&format!("rad:{RID}"), Some("ftp://seed.example.com")).is_err());
+        assert!(radicle_web_url("rad:not-a-rid", Some("seed.example.com")).is_err());
     }
 
     #[test]
@@ -318,19 +455,19 @@ mod tests {
         assert!(detect("rad://not-a-rid").is_err());
         assert!(detect("rad:not-a-rid").is_err());
         assert!(detect("rad:z123456789abcdefghijkmnopqrstuvwxy0").is_err());
-        assert!(radicle_clone_url("rad:not-a-rid", "seed.example.com").is_err());
+        assert!(radicle_clone_url("rad:not-a-rid", Some("seed.example.com")).is_err());
     }
 
     #[test]
     fn invalid_radicle_seed_and_gateway_fail() {
-        assert!(radicle_clone_url(&format!("rad:{RID}"), "").is_err());
-        assert!(radicle_clone_url(&format!("rad:{RID}"), "https://").is_err());
-        assert!(radicle_clone_url(&format!("rad:{RID}"), "ftp://seed.example.com").is_err());
+        assert!(radicle_clone_url(&format!("rad:{RID}"), Some("")).is_err());
+        assert!(radicle_clone_url(&format!("rad:{RID}"), Some("https://")).is_err());
+        assert!(radicle_clone_url(&format!("rad:{RID}"), Some("ftp://seed.example.com")).is_err());
         assert!(detect("https://radicle.network/nodes/seed.example.com/not-rad:id").is_err());
         assert!(detect("https://radicle.network/nodes//rad:id").is_err());
         assert!(radicle_clone_url(
             &format!("https://radicle.network/nodes/seed.example.com/rad:not-a-rid"),
-            "seed.example.com"
+            Some("seed.example.com")
         )
         .is_err());
     }
