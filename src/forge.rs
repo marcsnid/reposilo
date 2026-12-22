@@ -8,6 +8,7 @@ pub enum ForgeKind {
     GitHub,
     GitLab,
     Forgejo,
+    Tangled,
     Radicle,
     Generic,
 }
@@ -18,6 +19,7 @@ impl ForgeKind {
             Self::GitHub => "github",
             Self::GitLab => "gitlab",
             Self::Forgejo => "forgejo",
+            Self::Tangled => "tangled",
             Self::Radicle => "radicle",
             Self::Generic => "generic",
         }
@@ -90,22 +92,13 @@ fn parse_radicle_origin(url: &str) -> Result<Option<RadicleOrigin>> {
     Ok(None)
 }
 
-/// Detect the forge type and extract owner/repo from a repo URL.
-/// Handles https://, ssh (git@host:path), file:// and plain local paths
-/// (the latter two count as Generic, which makes testing with local
-/// fixture remotes trivial).
-pub fn detect(url: &str) -> Result<ForgeInfo> {
-    let trimmed = url.trim();
-    if let Some(origin) = parse_radicle_origin(trimmed)? {
-        return Ok(ForgeInfo {
-            kind: ForgeKind::Radicle,
-            owner: "radicle".to_string(),
-            name: origin.rid,
-        });
-    }
+fn normalize_host(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    host.strip_prefix("www.").unwrap_or(&host).to_string()
+}
 
-    let u = trimmed.trim_end_matches(".git");
-
+fn parse_remote_origin(url: &str) -> Result<(Option<String>, String)> {
+    let u = url.trim().trim_end_matches(".git");
     let (host, path) = if let Some(rest) = u.strip_prefix("git@") {
         // scp-like ssh URL: git@github.com:owner/repo
         let (h, p) = rest.split_once(':').with_context(|| format!("cannot parse ssh git url: {url}"))?;
@@ -119,19 +112,42 @@ pub fn detect(url: &str) -> Result<ForgeInfo> {
         // plain local path
         (None, u.to_string())
     };
+    Ok((host.map(|h| normalize_host(&h)), path))
+}
 
+/// Extract a normalized host from an HTTP(S) or scp-like SSH origin.
+pub fn origin_host(url: &str) -> Option<String> {
+    parse_remote_origin(url).ok().and_then(|(host, _)| host)
+}
+
+/// Detect the forge type and extract owner/repo from a repo URL.
+/// Handles https://, ssh (git@host:path), file:// and plain local paths
+/// (the latter two count as Generic, which makes testing with local
+/// fixture remotes trivial). Host matching ignores case and a leading `www.`.
+pub fn detect(url: &str) -> Result<ForgeInfo> {
+    let trimmed = url.trim();
+    if let Some(origin) = parse_radicle_origin(trimmed)? {
+        return Ok(ForgeInfo {
+            kind: ForgeKind::Radicle,
+            owner: "radicle".to_string(),
+            name: origin.rid,
+        });
+    }
+
+    let (host, path) = parse_remote_origin(trimmed)?;
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if segs.len() < 2 {
         bail!("url does not contain owner/repo path segments: {url}");
     }
-    let owner = segs[segs.len() - 2].to_string();
+    let owner_segment = segs[segs.len() - 2];
+    let owner = owner_segment.strip_prefix('@').unwrap_or(owner_segment).to_string();
     let name = segs[segs.len() - 1].to_string();
 
     let kind = match host.as_deref() {
         Some("github.com") => ForgeKind::GitHub,
         Some("gitlab.com") => ForgeKind::GitLab,
-        // Codeberg is the flagship Forgejo instance.
-        Some("codeberg.org") => ForgeKind::Forgejo,
+        Some("codeberg.org") | Some("gitea.com") | Some("code.forgejo.org") => ForgeKind::Forgejo,
+        Some("tangled.org") | Some("tangled.sh") => ForgeKind::Tangled,
         _ => ForgeKind::Generic,
     };
 
@@ -266,6 +282,85 @@ mod tests {
         assert_eq!(i.kind, ForgeKind::Forgejo);
         assert_eq!(i.owner, "dnkl");
         assert_eq!(i.name, "foot");
+    }
+
+    #[test]
+    fn gitea_and_forgejo_hosts_are_forgejo() {
+        for url in [
+            "https://gitea.com/alice/project.git",
+            "git@GITEA.COM:alice/project.git",
+            "https://code.forgejo.org/alice/project.git",
+        ] {
+            let i = detect(url).unwrap();
+            assert_eq!(i.kind, ForgeKind::Forgejo, "{url}");
+            assert_eq!(i.kind.id(), "forgejo");
+        }
+    }
+
+    #[test]
+    fn tangled_https_and_http_hosts() {
+        for (url, owner, name) in [
+            ("https://tangled.org/alice/project.git", "alice", "project"),
+            ("http://TANGLED.SH/bob/other", "bob", "other"),
+            ("https://WWW.TANGLED.ORG/group/subgroup/project.git", "subgroup", "project"),
+        ] {
+            let i = detect(url).unwrap();
+            assert_eq!(i.kind, ForgeKind::Tangled, "{url}");
+            assert_eq!(i.kind.id(), "tangled");
+            assert_eq!(i.owner, owner, "{url}");
+            assert_eq!(i.name, name, "{url}");
+        }
+    }
+
+    #[test]
+    fn tangled_ssh_strips_owner_at_and_git_suffix() {
+        let i = detect("git@WWW.TANGLED.SH:@alice/ssh-project.git").unwrap();
+        assert_eq!(i.kind, ForgeKind::Tangled);
+        assert_eq!(i.owner, "alice");
+        assert_eq!(i.name, "ssh-project");
+    }
+
+    #[test]
+    fn existing_forge_hosts_normalize_case_and_www() {
+        for (url, kind) in [
+            ("https://WWW.GITHUB.COM/owner/repo.git", ForgeKind::GitHub),
+            ("git@GITLAB.COM:owner/repo.git", ForgeKind::GitLab),
+            ("https://WWW.CODEBERG.ORG/owner/repo.git", ForgeKind::Forgejo),
+        ] {
+            assert_eq!(detect(url).unwrap().kind, kind, "{url}");
+        }
+    }
+
+    #[test]
+    fn unknown_host_remains_generic() {
+        let i = detect("https://example.com/owner/repo.git").unwrap();
+        assert_eq!(i.kind, ForgeKind::Generic);
+        assert_eq!(i.kind.id(), "generic");
+    }
+
+    #[test]
+    fn tangled_invalid_and_short_paths_fail() {
+        for url in [
+            "https://tangled.org/onlyowner",
+            "git@tangled.sh:onlyowner",
+            "git@tangled.org",
+            "not-a-url",
+        ] {
+            assert!(detect(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn origin_host_normalizes_hosts() {
+        assert_eq!(
+            origin_host("git@WWW.CODEBERG.ORG:owner/repo.git").as_deref(),
+            Some("codeberg.org")
+        );
+        assert_eq!(
+            origin_host("https://TANGLED.SH/owner/repo").as_deref(),
+            Some("tangled.sh")
+        );
+        assert_eq!(origin_host("file:///tmp/owner/repo"), None);
     }
 
     #[test]

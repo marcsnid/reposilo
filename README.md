@@ -14,6 +14,8 @@ goes away.
   schedule you set, with per-repo retention.
 - Archive Radicle repositories (`rad://<rid>`, `rad:<rid>`, or radicle.network
   gateway links) from a public seed over git.
+- Archive public Tangled repositories from tangled.org and tangled.sh using
+  the same git snapshot flow.
 - Edit one repo or a multi-selection from the same dialog: schedule, retention,
   tags, branches, and card color. Set the schedule to `0` for archive-only repos
   that are never checked automatically (manual refresh still works).

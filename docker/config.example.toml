@@ -113,6 +113,7 @@ fetch_avatars = true
 # token = "env:GITLAB_TOKEN"
 
 [forgejo]
+# Token for Forgejo-compatible hosts, including Codeberg and Gitea.
 # token = "env:FORGEJO_TOKEN"
 
 [radicle]

@@ -800,6 +800,49 @@ async fn index_labels_radicle_repositories() -> Result<()> {
 }
 
 #[tokio::test]
+async fn index_labels_tangled_and_forgejo_hosts() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("archive");
+    let cases = [
+        ("tangled-demo", "tangled", "https://tangled.org/alice/project.git", "Tangled"),
+        ("codeberg-demo", "forgejo", "https://codeberg.org/alice/project.git", "Codeberg"),
+        ("gitea-demo", "forgejo", "https://gitea.com/alice/project.git", "Gitea"),
+        ("forgejo-demo", "forgejo", "https://git.example.com/alice/project.git", "Forgejo"),
+        ("generic-demo", "generic", "https://example.com/alice/project.git", "remote"),
+    ];
+    for (rel, forge, origin, _) in cases.iter().copied() {
+        let dir = root.join(rel);
+        fs::create_dir_all(&dir)?;
+        let manifest = serde_json::json!({
+            "forge": forge,
+            "origin": origin,
+            "name": rel,
+            "added": "2025-01-01T00:00:00Z",
+            "default_branch": "main",
+        });
+        fs::write(dir.join("repo.json"), serde_json::to_vec(&manifest)?)?;
+    }
+
+    let (base, _st) = spawn_server(test_cfg(&root)).await;
+    let html = reqwest::get(format!("{base}/")).await?.text().await?;
+    for (rel, _, _, label) in cases.iter().copied() {
+        let marker = format!("data-rel=\"{rel}\"");
+        let start = html.find(&marker).unwrap_or_else(|| panic!("card missing for {rel}"));
+        let rest = &html[start..];
+        let end = rest[marker.len()..]
+            .find("data-rel=\"")
+            .map(|offset| marker.len() + offset)
+            .unwrap_or(rest.len());
+        let card = &rest[..end];
+        assert!(
+            card.contains(&format!(">{label}</a>")),
+            "wrong forge label for {rel}: {card}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn settings_platform_filters_roundtrip() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let (base, st) = spawn_server(test_cfg(&tmp.path().join("archive"))).await;

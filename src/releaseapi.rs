@@ -177,7 +177,7 @@ pub async fn fetch_release(
         ForgeKind::GitHub => github(crate::forgeapi::GITHUB_API, cfg, gov, cache, &info, tag).await,
         ForgeKind::GitLab => gitlab(cfg, gov, cache, origin, tag).await,
         ForgeKind::Forgejo => forgejo(cfg, gov, cache, origin, &info, tag).await,
-        ForgeKind::Generic | ForgeKind::Radicle => None,
+        ForgeKind::Generic | ForgeKind::Radicle | ForgeKind::Tangled => None,
     }
 }
 
@@ -356,7 +356,7 @@ pub async fn repo_avatar_url(
     match info.kind {
         ForgeKind::GitLab => gitlab_avatar(cfg, gov, cache, origin).await,
         ForgeKind::Forgejo => forgejo_avatar(cfg, gov, cache, origin, &info).await,
-        ForgeKind::GitHub | ForgeKind::Generic | ForgeKind::Radicle => None,
+        ForgeKind::GitHub | ForgeKind::Generic | ForgeKind::Radicle | ForgeKind::Tangled => None,
     }
 }
 
@@ -437,7 +437,7 @@ pub async fn latest_release_tag(
         }
         ForgeKind::GitLab => gitlab_latest_tag(cfg, gov, cache, origin).await,
         ForgeKind::Forgejo => forgejo_latest_tag(cfg, gov, cache, origin, &info).await,
-        ForgeKind::Generic | ForgeKind::Radicle => None,
+        ForgeKind::Generic | ForgeKind::Radicle | ForgeKind::Tangled => None,
     }
 }
 
@@ -603,7 +603,7 @@ async fn try_download(
                 req = req.header(reqwest::header::AUTHORIZATION, format!("token {tok}"));
             }
         }
-        ForgeKind::GitHub | ForgeKind::Generic | ForgeKind::Radicle => {}
+        ForgeKind::GitHub | ForgeKind::Generic | ForgeKind::Radicle | ForgeKind::Tangled => {}
     }
     let mut resp = req
         .send()

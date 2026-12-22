@@ -52,12 +52,17 @@ fn lang_class(name: &str) -> &'static str {
     }
 }
 
-/// Human-readable name for a forge id (the raw value stays on the manifest).
-fn forge_label(forge: &str) -> &'static str {
+/// Human-readable name for a forge id and origin (the raw value stays on the manifest).
+fn forge_label(forge: &str, origin: Option<&str>) -> &'static str {
     match forge {
         "github" => "GitHub",
         "gitlab" => "GitLab",
-        "forgejo" => "Forgejo",
+        "forgejo" => match origin.and_then(crate::forge::origin_host).as_deref() {
+            Some("codeberg.org") => "Codeberg",
+            Some("gitea.com") => "Gitea",
+            _ => "Forgejo",
+        },
+        "tangled" => "Tangled",
         "radicle" => "Radicle",
         "codeberg" => "Codeberg",
         "gitea" => "Gitea",
@@ -566,7 +571,7 @@ fn build_repo_card(
         rel: r.rel.clone(),
         name: r.manifest.display_name.clone().unwrap_or_else(|| r.manifest.name.clone()),
         forge: r.manifest.forge.clone(),
-        forge_label: forge_label(&r.manifest.forge).to_string(),
+        forge_label: forge_label(&r.manifest.forge, r.manifest.origin.as_deref()).to_string(),
         favorite: r.manifest.favorite,
         origin: r.manifest.origin.clone().unwrap_or_default(),
         description: r.manifest.description.clone().unwrap_or_default(),
@@ -973,7 +978,7 @@ pub async fn build_detail_ctx(st: &Arc<AppState>, repo: &crate::index::RepoEntry
             .unwrap_or_else(|| m.name.clone()),
         origin: m.origin.clone().unwrap_or_default(),
         forge: m.forge.clone(),
-        forge_label: forge_label(&m.forge).to_string(),
+        forge_label: forge_label(&m.forge, m.origin.as_deref()).to_string(),
         description: m.description.clone().unwrap_or_default(),
         notes: m.notes.clone().unwrap_or_default(),
         folder,
