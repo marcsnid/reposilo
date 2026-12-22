@@ -825,7 +825,7 @@ async fn index_labels_tangled_and_forgejo_hosts() -> Result<()> {
 
     let (base, _st) = spawn_server(test_cfg(&root)).await;
     let html = reqwest::get(format!("{base}/")).await?.text().await?;
-    for (rel, _, _, label) in cases.iter().copied() {
+    for (rel, _, _, label) in cases.iter() {
         let marker = format!("data-rel=\"{rel}\"");
         let start = html.find(&marker).unwrap_or_else(|| panic!("card missing for {rel}"));
         let rest = &html[start..];

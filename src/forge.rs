@@ -561,7 +561,7 @@ mod tests {
         assert!(detect("https://radicle.network/nodes/seed.example.com/not-rad:id").is_err());
         assert!(detect("https://radicle.network/nodes//rad:id").is_err());
         assert!(radicle_clone_url(
-            &format!("https://radicle.network/nodes/seed.example.com/rad:not-a-rid"),
+            "https://radicle.network/nodes/seed.example.com/rad:not-a-rid",
             Some("seed.example.com")
         )
         .is_err());

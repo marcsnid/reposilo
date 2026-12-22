@@ -442,6 +442,7 @@ pub struct Archiver {
 /// Options for a single add operation, grouped to keep the internal helper's
 /// argument list small.
 struct AddOptions<'a> {
+    slug_owner: &'a str,
     tags: &'a [String],
     notes: Option<String>,
     auto_update: bool,
@@ -585,11 +586,11 @@ impl Archiver {
             .add_repo_inner(
                 url,
                 &info,
-                &owner,
                 root,
                 &mut repo_dir,
                 &mut rel,
                 AddOptions {
+                    slug_owner: &owner,
                     tags,
                     notes,
                     auto_update,
@@ -616,13 +617,13 @@ impl Archiver {
         &self,
         url: &str,
         info: &forge::ForgeInfo,
-        slug_owner: &str,
         root: &Path,
         repo_dir: &mut PathBuf,
         rel: &mut String,
         opts: AddOptions<'_>,
     ) -> Result<()> {
         let AddOptions {
+            slug_owner,
             tags,
             notes,
             auto_update,
