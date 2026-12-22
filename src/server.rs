@@ -988,13 +988,27 @@ pub async fn spawn_add_job(
     let id = st.create_job("add", Some(job_url.clone())).await;
     // Reserve the owner-repo slug so two concurrent adds of the same repo can
     // never race in the same directory (the same key `refresh` uses).
-    let lock_key = crate::forge::detect(url).ok().map(|info| {
-        format!(
-            "{}-{}",
-            crate::archiver::sanitize(&info.owner),
-            crate::archiver::sanitize(&info.name)
-        )
-    });
+    let lock_key = match crate::forge::detect(url) {
+        Ok(info) => {
+            let radicle_node_host = if info.kind == crate::forge::ForgeKind::Radicle {
+                let cfg = st.cfg().await;
+                crate::forge::radicle_node_host(url, cfg.radicle.seed.as_deref())
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let owner = radicle_node_host
+                .as_deref()
+                .map(crate::archiver::sanitize)
+                .unwrap_or_else(|| crate::archiver::sanitize(&info.owner));
+            Some(format!(
+                "{owner}-{}",
+                crate::archiver::sanitize(&info.name)
+            ))
+        }
+        Err(_) => None,
+    };
     if let Some(key) = &lock_key {
         if !st.try_lock_repo(key).await {
             st.finish_job(id, Some(format!("a job is already running for {key}")))
@@ -1430,11 +1444,32 @@ async fn spawn_verify_job_inner(st: &Arc<AppState>, scheduled: bool) -> u64 {
 pub async fn assign_origin(st: &Arc<AppState>, repo: &RepoEntry, origin: &str) -> Result<String, ApiError> {
     let origin = origin.trim();
     let info = crate::forge::detect(origin).map_err(|e| ApiError::bad_request(format!("invalid origin: {e:#}")))?;
+    let cfg = st.cfg().await;
+    let radicle_node_host = if info.kind == crate::forge::ForgeKind::Radicle {
+        crate::forge::radicle_node_host(origin, cfg.radicle.seed.as_deref())
+            .map_err(|e| ApiError::bad_request(format!("invalid origin: {e:#}")))?
+    } else {
+        None
+    };
+    let origin = if info.kind == crate::forge::ForgeKind::Radicle {
+        crate::forge::radicle_web_url(origin, cfg.radicle.seed.as_deref())
+            .map_err(|e| ApiError::bad_request(format!("invalid origin: {e:#}")))?
+    } else {
+        crate::forge::canonical_origin(origin)
+    };
     let mut manifest = repo.manifest.clone();
 
     // promote/relocate to the flat owner-repo slug
     let root = st.root().await;
-    let new_slug = format!("{}-{}", crate::archiver::sanitize(&info.owner), crate::archiver::sanitize(&info.name));
+    let new_slug = if info.kind == crate::forge::ForgeKind::Radicle {
+        let owner = radicle_node_host
+            .as_deref()
+            .map(crate::archiver::sanitize)
+            .unwrap_or_else(|| crate::archiver::sanitize(&info.owner));
+        format!("{owner}-{}", crate::archiver::sanitize(&info.name))
+    } else {
+        format!("{}-{}", crate::archiver::sanitize(&info.owner), crate::archiver::sanitize(&info.name))
+    };
     let old_name = repo.dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let mut new_rel = repo.rel.clone();
     let mut new_dir = repo.dir.clone();
@@ -1465,7 +1500,7 @@ pub async fn assign_origin(st: &Arc<AppState>, repo: &RepoEntry, origin: &str) -
         }
     }
 
-    manifest.origin = Some(origin.to_string());
+    manifest.origin = Some(origin);
     manifest.forge = info.kind.id().to_string();
     manifest.name = info.name.clone();
     manifest.unidentified = false;

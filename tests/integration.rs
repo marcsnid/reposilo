@@ -12,7 +12,7 @@ use reposilo::config::Config;
 use reposilo::index::Index;
 use reposilo::types::read_json;
 
-fn git_ok(args: &[&str], cwd: Option<&Path>) {
+fn git_ok(args: &[&str], cwd: Option<&Path>) -> String {
     let mut cmd = Command::new("git");
     cmd.args(args);
     if let Some(d) = cwd {
@@ -24,6 +24,7 @@ fn git_ok(args: &[&str], cwd: Option<&Path>) {
         "git {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 const ID: &[&str] = &["-c", "user.email=test@example.com", "-c", "user.name=Test"];
@@ -32,8 +33,11 @@ const ID: &[&str] = &["-c", "user.email=test@example.com", "-c", "user.name=Test
 /// Nesting under `remotes/` gives a stable owner segment ("remotes") in the
 /// archive tree regardless of where the tempdir lives.
 fn make_remote(parent: &Path, name: &str) -> PathBuf {
-    let remotes = parent.join("remotes");
-    fs::create_dir_all(&remotes).unwrap();
+    make_remote_in(parent, &parent.join("remotes"), name)
+}
+
+fn make_remote_in(parent: &Path, remotes: &Path, name: &str) -> PathBuf {
+    fs::create_dir_all(remotes).unwrap();
     let remote = remotes.join(format!("{name}.git"));
     git_ok(&["init", "--bare", "-b", "master", remote.to_str().unwrap()], None);
 
@@ -637,5 +641,125 @@ async fn add_archives_a_release_prefixed_tag() -> Result<()> {
     assert!(rel.join("relpref-release-2.1.0.zip").exists(), "release zip missing");
     let sc = read_json::<reposilo::types::SnapshotSidecar>(&rel.join("relpref-release-2.1.0.json"))?;
     assert_eq!(sc.version.as_deref(), Some("2.1.0"), "the display version is canonical");
+    Ok(())
+}
+
+#[tokio::test]
+async fn radicle_bare_rid_without_seed_fails_before_folder_creation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let archive = tmp.path().join("archive");
+    fs::create_dir_all(&archive)?;
+    let rid = "z123456789abcdefghijkmnopqrstuvwxyz";
+    let archiver = Archiver::new(test_cfg(&archive));
+
+    let err = archiver
+        .add_repo_in_folder(&format!("rad:{rid}"), &[], None, Some("games/xboxs"), true)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("[radicle] seed"));
+    assert!(!archive.join("games").exists());
+    assert!(!archive.join(format!("radicle-{rid}")).exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn radicle_add_and_refresh_use_file_seed_fallback() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let archive = tmp.path().join("archive");
+    fs::create_dir_all(&archive)?;
+
+    let rid = "z123456789abcdefghijkmnopqrstuvwxyz";
+    let seed_dir = tmp.path().join("seed");
+    let _remote = make_remote_in(tmp.path(), &seed_dir, rid);
+    let origin = format!("rad:{rid}");
+    let canonical = format!("rad://{rid}");
+
+    let mut cfg = test_cfg(&archive);
+    cfg.radicle.seed = Some(file_url(&seed_dir));
+    let archiver = Archiver::new(cfg);
+    let repo_dir = archiver.add_repo(&origin, &[], None).await?;
+
+    // A file seed has no node host, so the offline fallback keeps the radicle owner.
+    assert_eq!(repo_dir, archive.join(format!("radicle-{rid}")));
+    let manifest = read_json::<reposilo::types::RepoManifest>(&repo_dir.join("repo.json"))?;
+    assert_eq!(manifest.forge, "radicle");
+    assert_eq!(manifest.origin.as_deref(), Some(canonical.as_str()));
+    assert_eq!(manifest.name, rid);
+    assert_eq!(manifest.default_branch, "master");
+    assert_eq!(manifest.description.as_deref(), Some("hello"));
+
+    let branch_dir = repo_dir.join("branch").join("master");
+    let zips: Vec<_> = fs::read_dir(&branch_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "zip"))
+        .collect();
+    assert_eq!(zips.len(), 1);
+    let sidecar = read_json::<reposilo::types::SnapshotSidecar>(&zips[0].with_extension("json"))?;
+    assert_eq!(sidecar.origin, canonical);
+
+    let summary = archiver.refresh_repo(&repo_dir).await?;
+    assert!(!summary.new_branch_snapshot);
+    assert!(summary.new_release.is_none());
+    assert!(!summary.remote_unavailable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn radicle_project_name_uses_final_folder_for_snapshots() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let archive = tmp.path().join("archive");
+    fs::create_dir_all(&archive)?;
+
+    let rid = "z123456789abcdefghijkmnopqrstuvwxyz";
+    let seed_dir = tmp.path().join("seed");
+    let remote = make_remote_in(tmp.path(), &seed_dir, rid);
+    let work = tmp.path().join(format!("work-{rid}"));
+    fs::remove_file(work.join("README.md"))?;
+    fs::write(
+        work.join("radicle.json"),
+        r#"{"payload":{"xyz.radicle.project":{"name":"DemoProject","description":"Demo desc","defaultBranch":"master"}}}"#,
+    )?;
+    git_ok(&["add", "."], Some(&work));
+    let mut args = ID.to_vec();
+    args.extend(["commit", "-m", "identity"]);
+    git_ok(&args, Some(&work));
+    git_ok(&["push", "origin", "master"], Some(&work));
+    let commit = git_ok(&["rev-parse", "HEAD"], Some(&work));
+    git_ok(&["update-ref", "refs/rad/id", &commit], Some(&remote));
+
+    let origin = format!("rad:{rid}");
+    let canonical = format!("rad://{rid}");
+    let mut cfg = test_cfg(&archive);
+    cfg.radicle.seed = Some(file_url(&seed_dir));
+    let archiver = Archiver::new(cfg);
+    let repo_dir = archiver
+        .add_repo_in_folder(&origin, &[], None, Some("games/xboxs"), true)
+        .await?;
+
+    let rel = "games/xboxs/radicle-DemoProject";
+    assert_eq!(repo_dir, archive.join(rel));
+    assert!(!archive.join("games/xboxs").join(format!("radicle-{rid}")).exists());
+    let manifest = read_json::<reposilo::types::RepoManifest>(&repo_dir.join("repo.json"))?;
+    assert_eq!(manifest.forge, "radicle");
+    assert_eq!(manifest.origin.as_deref(), Some(canonical.as_str()));
+    assert_eq!(manifest.name, "DemoProject");
+    assert_eq!(manifest.description.as_deref(), Some("Demo desc"));
+
+    let branch_dir = repo_dir.join("branch").join("master");
+    let zips: Vec<_> = fs::read_dir(&branch_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "zip"))
+        .collect();
+    assert_eq!(zips.len(), 1);
+    let sidecar = read_json::<reposilo::types::SnapshotSidecar>(&zips[0].with_extension("json"))?;
+    assert_eq!(sidecar.repo, rel);
+    assert_eq!(sidecar.origin, canonical);
+
+    let summary = archiver.refresh_repo(&repo_dir).await?;
+    assert!(!summary.new_branch_snapshot);
+    assert!(summary.new_release.is_none());
+    assert!(!summary.remote_unavailable);
     Ok(())
 }

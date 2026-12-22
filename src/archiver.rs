@@ -321,6 +321,42 @@ async fn git(timeout_secs: u64, args: &[&str], cwd: Option<&Path>) -> Result<Str
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RadicleProjectMetadata {
+    name: Option<String>,
+    description: Option<String>,
+    default_branch: Option<String>,
+}
+
+fn parse_radicle_project_metadata(json: &str) -> Option<RadicleProjectMetadata> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let project = value.get("payload")?.get("xyz.radicle.project")?;
+    let field = |key: &str| -> Option<String> {
+        project
+            .get(key)?
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+    };
+    let metadata = RadicleProjectMetadata {
+        name: field("name"),
+        description: field("description"),
+        default_branch: field("defaultBranch"),
+    };
+    (metadata.name.is_some() || metadata.description.is_some() || metadata.default_branch.is_some())
+        .then_some(metadata)
+}
+
+fn parse_radicle_identity_blob(json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    value
+        .get("blob")?
+        .as_str()
+        .map(str::trim)
+        .filter(|blob| !blob.is_empty())
+        .map(str::to_string)
+}
+
 pub(crate) fn sha256_file(path: &Path) -> Result<(u64, String)> {
     let mut f = fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -406,6 +442,7 @@ pub struct Archiver {
 /// Options for a single add operation, grouped to keep the internal helper's
 /// argument list small.
 struct AddOptions<'a> {
+    slug_owner: &'a str,
     tags: &'a [String],
     notes: Option<String>,
     auto_update: bool,
@@ -429,6 +466,49 @@ impl Archiver {
         Self { cfg, governor, http_cache }
     }
 
+    async fn resolve_source(&self, origin: &str) -> Result<String> {
+        forge::radicle_clone_url(origin, self.cfg.radicle.seed.as_deref())
+    }
+
+    async fn read_radicle_project_metadata(&self, git_dir: &Path) -> Option<RadicleProjectMetadata> {
+        let _ = git(
+            self.cfg.git.timeout_secs,
+            &["fetch", "--depth", "1", "origin", "refs/rad/id:refs/rad/id"],
+            Some(git_dir),
+        )
+        .await;
+
+        if let Some(metadata) = git(
+            self.cfg.git.timeout_secs,
+            &["show", "refs/rad/id:radicle.json"],
+            Some(git_dir),
+        )
+        .await
+        .ok()
+        .and_then(|json| parse_radicle_project_metadata(&json))
+        {
+            return Some(metadata);
+        }
+
+        // Some identity refs store the document as a blob referenced by `0`.
+        let entry = git(
+            self.cfg.git.timeout_secs,
+            &["show", "refs/rad/id:0"],
+            Some(git_dir),
+        )
+        .await
+        .ok()?;
+        let blob = parse_radicle_identity_blob(&entry)?;
+        let document = git(
+            self.cfg.git.timeout_secs,
+            &["cat-file", "-p", &blob],
+            Some(git_dir),
+        )
+        .await
+        .ok()?;
+        parse_radicle_project_metadata(&document)
+    }
+
     /// Add a repo at the archive root. Convenience wrapper around
     /// [`add_repo_in_folder`].
     #[tracing::instrument(skip(self, notes))]
@@ -436,8 +516,8 @@ impl Archiver {
         self.add_repo_in_folder(url, tags, notes, None, true).await
     }
 
-    /// Add a repo, optionally under a category folder. The archive path
-    /// (`folder/owner-repo`) is fixed before any snapshot is written, so the
+    /// Add a repo, optionally under a category folder. The final archive path
+    /// (`folder/owner-repo`) is settled before any snapshot is written, so the
     /// sidecars record the fully scoped location from the start instead of
     /// being moved after the fact.
     ///
@@ -455,10 +535,18 @@ impl Archiver {
         auto_update: bool,
     ) -> Result<PathBuf> {
         let info = forge::detect(url)?;
+        let radicle_node_host = if info.kind == forge::ForgeKind::Radicle {
+            forge::radicle_node_host(url, self.cfg.radicle.seed.as_deref())?
+        } else {
+            None
+        };
         let root = Path::new(&self.cfg.archive.root);
         // flat "owner-repo" leaf: fork collisions (same name, different
         // owners) live side by side instead of under owner folders
-        let owner = sanitize(&info.owner);
+        let owner = radicle_node_host
+            .as_deref()
+            .map(sanitize)
+            .unwrap_or_else(|| sanitize(&info.owner));
         let name = sanitize(&info.name);
         let slug = format!("{owner}-{name}");
         let folder = folder
@@ -472,11 +560,12 @@ impl Archiver {
             // is later moved out or deleted.
             ensure_folder_manifests(root, f)?;
         }
-        let rel = match folder {
+        let mut rel = match folder {
             Some(f) => format!("{f}/{slug}"),
             None => slug.clone(),
         };
-        let repo_dir = root.join(&rel);
+        let mut repo_dir = root.join(&rel);
+        let initial_repo_dir = repo_dir.clone();
         if repo_dir.join("repo.json").exists() {
             bail!("already archived: {} (use `refresh`)", repo_dir.display());
         }
@@ -497,9 +586,11 @@ impl Archiver {
             .add_repo_inner(
                 url,
                 &info,
-                &repo_dir,
-                &rel,
+                root,
+                &mut repo_dir,
+                &mut rel,
                 AddOptions {
+                    slug_owner: &owner,
                     tags,
                     notes,
                     auto_update,
@@ -512,6 +603,10 @@ impl Archiver {
                 if !pre_existing {
                     // never leave a half-written repo that blocks a clean retry
                     let _ = fs::remove_dir_all(&repo_dir);
+                } else if repo_dir != initial_repo_dir && !initial_repo_dir.exists() {
+                    // A pre-existing orphan may have been renamed before a later
+                    // failure; put it back rather than deleting user data.
+                    let _ = fs::rename(&repo_dir, &initial_repo_dir);
                 }
                 Err(e)
             }
@@ -522,46 +617,107 @@ impl Archiver {
         &self,
         url: &str,
         info: &forge::ForgeInfo,
-        repo_dir: &Path,
-        rel: &str,
+        root: &Path,
+        repo_dir: &mut PathBuf,
+        rel: &mut String,
         opts: AddOptions<'_>,
     ) -> Result<()> {
         let AddOptions {
+            slug_owner,
             tags,
             notes,
             auto_update,
         } = opts;
-        fs::create_dir_all(repo_dir)
+        fs::create_dir_all(repo_dir.as_path())
             .with_context(|| format!("cannot create {}", repo_dir.display()))?;
-        let manifest_path = repo_dir.join("repo.json");
+        let origin = if info.kind == forge::ForgeKind::Radicle {
+            forge::radicle_web_url(url, self.cfg.radicle.seed.as_deref())?
+        } else {
+            forge::canonical_origin(url)
+        };
+        // Resolve from the original input so a gateway's embedded seed is honored.
+        let git_source = self.resolve_source(url).await?;
+        let mut repo_name = info.name.clone();
 
         // The git store is ephemeral for shallow mode (depth > 0): clone to a
         // temp dir, take the zips + metadata, drop the temp. Only full-mirror
         // mode (depth = 0) keeps the git store on disk.
-        let shallow = repo_dir.join("shallow.git");
+        let mut shallow = repo_dir.join("shallow.git");
         let temp = if self.cfg.git.depth == 0 {
-            self.clone_shallow(url, &shallow).await?;
+            self.clone_shallow(&git_source, &shallow).await?;
             None
         } else {
             let t = tempfile::tempdir().context("tempdir for clone")?;
-            self.clone_shallow(url, t.path()).await?;
+            self.clone_shallow(&git_source, t.path()).await?;
             Some(t)
         };
-        let git_dir = temp.as_ref().map(|t| t.path()).unwrap_or(&shallow);
 
-        let branch = git(self.cfg.git.timeout_secs, &["symbolic-ref", "--short", "HEAD"], Some(git_dir))
-            .await
-            .context("could not detect default branch")?;
+        let radicle_metadata = {
+            let git_dir = temp.as_ref().map(|t| t.path()).unwrap_or(&shallow);
+            if info.kind == forge::ForgeKind::Radicle {
+                self.read_radicle_project_metadata(git_dir).await
+            } else {
+                None
+            }
+        };
+        if let Some(name) = radicle_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.name.as_deref())
+            .filter(|name| !name.is_empty())
+        {
+            repo_name = name.to_string();
+            let project_slug = format!("{slug_owner}-{}", sanitize(name));
+            let project_dir = repo_dir.parent().unwrap_or(root).join(&project_slug);
+            if project_dir.as_path() != repo_dir.as_path()
+                && !project_dir.exists()
+                && crate::index::find_repo_by_slug(root, &project_slug).is_none()
+            {
+                let project_rel = match rel.rsplit_once('/') {
+                    Some((folder, _)) => format!("{folder}/{project_slug}"),
+                    None => project_slug.clone(),
+                };
+                fs::rename(repo_dir.as_path(), &project_dir).with_context(|| {
+                    format!("cannot move {} to {}", repo_dir.display(), project_dir.display())
+                })?;
+                *repo_dir = project_dir;
+                *rel = project_rel;
+                if temp.is_none() {
+                    shallow = repo_dir.join("shallow.git");
+                }
+            }
+        }
+        let git_dir = temp.as_ref().map(|t| t.path()).unwrap_or(&shallow);
+        let manifest_path = repo_dir.join("repo.json");
+        // Keep HEAD detection authoritative; identity metadata is only a fallback.
+        let branch = match git(
+            self.cfg.git.timeout_secs,
+            &["symbolic-ref", "--short", "HEAD"],
+            Some(git_dir),
+        )
+        .await
+        {
+            Ok(branch) => branch,
+            Err(err) => radicle_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.default_branch.as_deref())
+                .filter(|branch| !branch.is_empty())
+                .map(str::to_string)
+                .ok_or(err)
+                .context("could not detect default branch")?,
+        };
 
         // best-effort: derive a description from the README's first paragraph
         let mut description = crate::files::readme_description(git_dir, &branch).await;
+        if description.is_none() {
+            description = radicle_metadata.and_then(|metadata| metadata.description);
+        }
         // primary language from the tree (byte-weighted extensions)
         let language = crate::files::ls_tree(git_dir, &branch)
             .await
             .ok()
             .and_then(|tree| crate::files::detect_language(&tree));
         // forge enrichment (GitHub: stars, topics → suggested tags, description)
-        let (stars, suggested_tags, mut avatar_url) = match crate::forgeapi::github_repo_meta(&self.cfg, &self.governor, &self.http_cache, url).await {
+        let (stars, suggested_tags, mut avatar_url) = match crate::forgeapi::github_repo_meta(&self.cfg, &self.governor, &self.http_cache, &origin).await {
             Some(meta) => {
                 if description.is_none() {
                     description = meta.description;
@@ -573,7 +729,7 @@ impl Archiver {
         // GitLab and Forgejo icons come from their own API. GitHub already
         // resolved its avatar above, so this is a no-op there.
         if avatar_url.is_none() {
-            avatar_url = crate::releaseapi::repo_avatar_url(&self.cfg, &self.governor, &self.http_cache, url).await;
+            avatar_url = crate::releaseapi::repo_avatar_url(&self.cfg, &self.governor, &self.http_cache, &origin).await;
         }
 
         // `[tags] folders`: the folder a repo lands in contributes its path
@@ -614,9 +770,9 @@ impl Archiver {
         };
 
         let manifest = RepoManifest {
-            origin: Some(url.to_string()),
+            origin: Some(origin.clone()),
             forge: info.kind.id().to_string(),
-            name: info.name.clone(),
+            name: repo_name.clone(),
             display_name: None,
             added: now_rfc3339(),
             tags: manifest_tags,
@@ -652,16 +808,16 @@ impl Archiver {
         }
 
         if self.cfg.scheduler.run_on_add {
-            self.snapshot_ref(repo_dir, git_dir, rel, &info.name, url, &branch, SnapshotKind::Branch, None, None, None)
+            self.snapshot_ref(repo_dir, git_dir, rel, &repo_name, &origin, &branch, SnapshotKind::Branch, None, None, None)
                 .await
                 .context("failed to snapshot default branch")?;
 
-            if let Some(tag) = self.latest_release_tag(url).await? {
-                match self.fetch_tag(git_dir, url, &tag).await {
+            if let Some(tag) = self.latest_release_tag(&git_source, &origin).await? {
+                match self.fetch_tag(git_dir, &git_source, &tag).await {
                     Ok(_) => {
                         let version = release_display_version(&tag);
                         let mut sc = self
-                            .snapshot_ref(repo_dir, git_dir, rel, &info.name, url, &tag, SnapshotKind::Release, Some(&version), None, None)
+                            .snapshot_ref(repo_dir, git_dir, rel, &repo_name, &origin, &tag, SnapshotKind::Release, Some(&version), None, None)
                             .await
                             .context("failed to archive release")?;
                         if let Err(e) = self.sync_release_assets(repo_dir, &mut sc).await {
@@ -761,15 +917,15 @@ impl Archiver {
     /// source (offline, forge-agnostic). When a repo has no semver tag at all,
     /// fall back to the forge's own "latest release" so projects that tag with
     /// non-semver names (dates, codenames, `TDB...`) are archived too.
-    async fn latest_release_tag(&self, url: &str) -> Result<Option<String>> {
-        if let Some(tag) = self.ls_remote_latest_semver(url).await? {
+    async fn latest_release_tag(&self, git_source: &str, origin: &str) -> Result<Option<String>> {
+        if let Some(tag) = self.ls_remote_latest_semver(git_source).await? {
             return Ok(Some(tag));
         }
         Ok(crate::releaseapi::latest_release_tag(
             &self.cfg,
             &self.governor,
             &self.http_cache,
-            url,
+            origin,
         )
         .await)
     }
@@ -1152,6 +1308,12 @@ impl Archiver {
             summary.remote_unavailable = true;
             return Ok(summary);
         }
+        // Keep a stored gateway URL intact so refresh uses its embedded seed.
+        let origin = if origin.starts_with("https://radicle.network/") {
+            origin
+        } else {
+            forge::canonical_origin(&origin)
+        };
         if automatic && manifest.schedule.interval_days == 0 {
             tracing::debug!(repo = %rel, "automatic updates disabled; skipping scheduled refresh");
             return Ok(summary);
@@ -1165,8 +1327,20 @@ impl Archiver {
 
         // Probe the remote first (cheap). If it's gone entirely, record that
         // state on the manifest and keep the local archive untouched.
-        self.pace_remote(&origin).await?;
-        let head_out = git(self.cfg.git.timeout_secs, &["ls-remote", "--symref", &origin, "HEAD"], None).await;
+        let resolved = self.resolve_source(&origin).await;
+        let (git_source, head_out) = match resolved {
+            Ok(git_source) => {
+                self.pace_remote(&git_source).await?;
+                let head_out = git(
+                    self.cfg.git.timeout_secs,
+                    &["ls-remote", "--symref", &git_source, "HEAD"],
+                    None,
+                )
+                .await;
+                (git_source, head_out)
+            }
+            Err(err) => (origin.clone(), Err(err)),
+        };
         let Ok(head_out) = head_out else {
             summary.remote_unavailable = true;
             // track consecutive unavailability; after dead_after_days, declare
@@ -1209,12 +1383,12 @@ impl Archiver {
         // from the remote simply produce no ref and keep their archived copy.
         let mut remote_shas: HashMap<String, String> = HashMap::new();
         if !tracked_branches.is_empty() {
-            self.pace_remote(&origin).await?;
+            self.pace_remote(&git_source).await?;
             let refspecs: Vec<String> = tracked_branches
                 .iter()
                 .map(|b| format!("refs/heads/{b}"))
                 .collect();
-            let mut args: Vec<&str> = vec!["ls-remote", &origin];
+            let mut args: Vec<&str> = vec!["ls-remote", &git_source];
             args.extend(refspecs.iter().map(String::as_str));
             let refs = git(self.cfg.git.timeout_secs, &args, None)
                 .await
@@ -1242,7 +1416,7 @@ impl Archiver {
         let default_remote_sha = remote_shas.get(&default_branch).cloned().unwrap_or_default();
 
         // releases check (before deciding to clone anything)
-        let new_release_tag = self.latest_release_tag(&origin).await.ok().flatten();
+        let new_release_tag = self.latest_release_tag(&git_source, &origin).await.ok().flatten();
         let release_needed = if let Some(tag) = &new_release_tag {
             let archived = archived_release_tags(repo_dir);
             if archived.iter().any(|t| t == tag) {
@@ -1287,16 +1461,16 @@ impl Archiver {
         // benefit anyway: a changed tree must be re-downloaded regardless)
         let temp = if mirror {
             for (branch, _, _) in &branch_changes {
-                self.fetch_branch(&shallow, &origin, branch).await?;
+                self.fetch_branch(&shallow, &git_source, branch).await?;
             }
             None
         } else {
             let t = tempfile::tempdir().context("tempdir for refresh")?;
-            self.clone_shallow(&origin, t.path()).await?;
+            self.clone_shallow(&git_source, t.path()).await?;
             // The shallow clone follows HEAD only; bring in every other
             // changed branch before snapshotting it.
             for (branch, _, _) in &branch_changes {
-                self.fetch_branch(t.path(), &origin, branch).await?;
+                self.fetch_branch(t.path(), &git_source, branch).await?;
             }
             Some(t)
         };
@@ -1344,7 +1518,7 @@ impl Archiver {
         // release snapshot
         if release_needed {
             if let Some(tag) = new_release_tag {
-                if self.fetch_tag(git_dir, &origin, &tag).await.is_ok() {
+                if self.fetch_tag(git_dir, &git_source, &tag).await.is_ok() {
                     let version = release_display_version(&tag);
                     let mut sc = self
                         .snapshot_ref(repo_dir, git_dir, &rel, &name, &origin, &tag, SnapshotKind::Release, Some(&version), None, None)
@@ -1567,6 +1741,37 @@ fn archived_latest_release(repo_dir: &Path) -> Option<semver::Version> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radicle_project_metadata_parses_payload_fields() {
+        let metadata = parse_radicle_project_metadata(
+            r#"{"delegates":[],"payload":{"xyz.radicle.project":{"defaultBranch":"main","description":"A project","name":"demo"}},"threshold":1}"#,
+        )
+        .unwrap();
+        assert_eq!(metadata.name.as_deref(), Some("demo"));
+        assert_eq!(metadata.description.as_deref(), Some("A project"));
+        assert_eq!(metadata.default_branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn radicle_identity_entry_parses_blob_oid() {
+        let blob = parse_radicle_identity_blob(r#"{"delegates":[],"blob":"abc123","threshold":1}"#).unwrap();
+        assert_eq!(blob, "abc123");
+        assert!(parse_radicle_identity_blob(r#"{"delegates":[]}"#).is_none());
+    }
+
+    #[test]
+    fn radicle_project_metadata_allows_missing_fields() {
+        let metadata = parse_radicle_project_metadata(
+            r#"{"payload":{"xyz.radicle.project":{"name":"demo"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(metadata.name.as_deref(), Some("demo"));
+        assert_eq!(metadata.description, None);
+        assert_eq!(metadata.default_branch, None);
+        assert!(parse_radicle_project_metadata(r#"{"payload":{}}"#).is_none());
+        assert!(parse_radicle_project_metadata("not json").is_none());
+    }
 
     #[test]
     fn git_host_only_paces_http_remotes() {

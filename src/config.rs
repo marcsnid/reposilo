@@ -18,6 +18,7 @@ pub struct Config {
     pub github: GithubCfg,
     pub gitlab: ForgeTokenCfg,
     pub forgejo: ForgeTokenCfg,
+    pub radicle: RadicleCfg,
     pub releases: ReleasesCfg,
     pub remote: RemoteCfg,
     pub cache: CacheCfg,
@@ -266,6 +267,14 @@ impl ForgeTokenCfg {
     pub fn resolved_token(&self) -> Option<String> {
         resolve_token(self.token.as_deref())
     }
+}
+
+/// Public Radicle seed configuration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RadicleCfg {
+    /// Base URL of the public seed used for git clones.
+    pub seed: Option<String>,
 }
 
 /// Outbound request pacing shared by every forge path.
@@ -559,11 +568,24 @@ mod tests {
     }
 
     #[test]
+    fn radicle_seed_is_optional_and_parses() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.radicle.seed.is_none());
+
+        let cfg: Config = toml::from_str("[radicle]\n").unwrap();
+        assert!(cfg.radicle.seed.is_none());
+
+        let cfg: Config = toml::from_str("[radicle]\nseed = \"seed.example.com\"\n").unwrap();
+        assert_eq!(cfg.radicle.seed.as_deref(), Some("seed.example.com"));
+    }
+
+    #[test]
     fn example_config_parses() {
         let s = include_str!("../docker/config.example.toml");
         let cfg: Config = toml::from_str(s).expect("docker/config.example.toml must parse");
         assert_eq!(cfg.notifications.keep_days, 14);
         assert!(cfg.ui.color);
+        assert!(cfg.radicle.seed.is_none());
     }
 
     #[test]

@@ -31,8 +31,11 @@ fn git_ok(args: &[&str], cwd: Option<&Path>) {
 const ID: &[&str] = &["-c", "user.email=test@example.com", "-c", "user.name=Test"];
 
 fn make_remote(parent: &Path, name: &str) -> (PathBuf, PathBuf) {
-    let remotes = parent.join("remotes");
-    fs::create_dir_all(&remotes).unwrap();
+    make_remote_in(parent, &parent.join("remotes"), name)
+}
+
+fn make_remote_in(parent: &Path, remotes: &Path, name: &str) -> (PathBuf, PathBuf) {
+    fs::create_dir_all(remotes).unwrap();
     let remote = remotes.join(format!("{name}.git"));
     git_ok(&["init", "--bare", "-b", "master", remote.to_str().unwrap()], None);
     let work = parent.join(format!("work-{name}"));
@@ -443,5 +446,85 @@ async fn api_add_can_start_archive_only() -> Result<()> {
         tmp.path().join("archive/remotes-apihoard/repo.json"),
     )?)?;
     assert_eq!(manifest["schedule"]["interval_days"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn radicle_api_add_and_refresh_use_public_seed() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let archive = tmp.path().join("archive");
+    fs::create_dir_all(&archive)?;
+
+    let rid = "z123456789abcdefghijkmnopqrstuvwxyz";
+    let seed_dir = tmp.path().join("seed");
+    let (_remote, _work) = make_remote_in(tmp.path(), &seed_dir, rid);
+    let origin = format!("rad://{rid}");
+    let repo_path = format!("radicle-{rid}");
+
+    let mut cfg = test_cfg(&archive);
+    cfg.radicle.seed = Some(file_url(&seed_dir));
+    let (base, _st) = spawn_server(cfg).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{base}/api/repos"))
+        .json(&serde_json::json!({ "url": format!("rad:{rid}") }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 202);
+    let resp: Value = response.json().await?;
+    let job_id = resp["job_id"].as_u64().unwrap();
+    let job = wait_job(&base, job_id).await;
+    assert_eq!(job["status"], "done", "{job}");
+
+    let list: Value = client.get(format!("{base}/api/repos")).send().await?.json().await?;
+    assert_eq!(list["total"], 1);
+    let repo = &list["repos"][0];
+    assert_eq!(repo["path"], repo_path);
+    assert_eq!(repo["forge"], "radicle");
+    assert_eq!(repo["origin"].as_str(), Some(origin.as_str()));
+    assert_eq!(repo["name"], rid);
+    assert_eq!(repo["default_branch"], "master");
+    assert_eq!(repo["branch_snapshot_count"], 1);
+
+    let detail: Value = client
+        .get(format!("{base}/api/repos/{repo_path}"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(detail["branch_snapshots"].as_array().unwrap().len(), 1);
+    let snapshot = &detail["branch_snapshots"][0];
+    if snapshot["origin"].is_null() {
+        let sidecar = archive
+            .join(&repo_path)
+            .join("branch/master")
+            .join(snapshot["file"].as_str().unwrap())
+            .with_extension("json");
+        let sidecar: Value = serde_json::from_str(&fs::read_to_string(sidecar)?)?;
+        assert_eq!(sidecar["origin"].as_str(), Some(origin.as_str()));
+    } else {
+        assert_eq!(snapshot["origin"].as_str(), Some(origin.as_str()));
+    }
+
+    let response = client
+        .post(format!("{base}/api/repos/{repo_path}/refresh"))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 202);
+    let resp: Value = response.json().await?;
+    let job_id = resp["job_id"].as_u64().unwrap();
+    let job = wait_job(&base, job_id).await;
+    assert_eq!(job["status"], "done", "{job}");
+
+    let detail: Value = client
+        .get(format!("{base}/api/repos/{repo_path}"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(detail["branch_snapshot_count"], 1);
+    assert_eq!(detail["branch_snapshots"].as_array().unwrap().len(), 1);
+    assert!(detail["remote_state"].is_null(), "{detail}");
     Ok(())
 }

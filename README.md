@@ -12,6 +12,10 @@ goes away.
 
 - Keeps any git repo as a zip (or tar.zst) snapshot plus release tags, on a
   schedule you set, with per-repo retention.
+- Archive Radicle repositories (`rad://<rid>`, `rad:<rid>`, or radicle.network
+  gateway links) from a public seed over git.
+- Archive public Tangled repositories from tangled.org and tangled.sh using
+  the same git snapshot flow.
 - Edit one repo or a multi-selection from the same dialog: schedule, retention,
   tags, branches, and card color. Set the schedule to `0` for archive-only repos
   that are never checked automatically (manual refresh still works).
@@ -70,7 +74,8 @@ Grab a prebuilt binary from the
 cargo build --release
 ```
 
-The only runtime dependency is `git`.
+The only runtime dependency is `git`. Radicle support needs no extra runtime
+dependencies and archives public repositories only.
 
 ## Usage
 
@@ -81,6 +86,7 @@ reposilo user add yourname --password <pw>   # optional: enable login
 
 # add + manage repos
 reposilo add https://github.com/BurntSushi/ripgrep.git --tag cli --tag rust
+reposilo add rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5 # add a Radicle repository
 reposilo list --tag cli --tag rust
 reposilo refresh all                         # pull new snapshots/releases
 reposilo reindex --catalog                    # stats + catalog.json
@@ -126,7 +132,14 @@ reposilo autotag                             # apply (merges, never removes)
 The config file lives at `~/.config/reposilo/config.toml` (or `--config`).
 Every key, with its default and a short comment, is listed in
 [`docker/config.example.toml`](docker/config.example.toml). The Settings page
-in the web UI covers most of the common options at runtime.
+in the web UI covers most of the common options at runtime. `[radicle] seed`
+is optional and has no default. Gateway links carry the node host and work
+without it; bare `rad:<rid>` and `rad://<rid>` inputs require `[radicle] seed`.
+For example, the config file can contain this commented setting:
+
+```toml
+# seed = "oak.radicle.garden"
+```
 
 ### Stats and monitoring
 

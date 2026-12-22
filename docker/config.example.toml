@@ -113,7 +113,13 @@ fetch_avatars = true
 # token = "env:GITLAB_TOKEN"
 
 [forgejo]
+# Token for Forgejo-compatible hosts, including Codeberg and Gitea.
 # token = "env:FORGEJO_TOKEN"
+
+[radicle]
+# Optional public seed base URL for Radicle git clones. No token is required.
+# Gateway links carry their node host; bare RIDs need this setting.
+# seed = "oak.radicle.garden"
 
 [icons]
 # Download the repo owner's avatar (GitHub, GitLab, Forgejo) as the repo icon.
